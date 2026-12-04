@@ -2,6 +2,19 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-04 — v0.25.1: learning ran on every page load
+
+- **Bug:** `boot()` starts the autopilot on every page, and `autoPilot()` wrote `lastPilotAt` only in its `finally`.
+  Navigating while a pass was running (it takes minutes) lost the timestamp, so the next page believed it had
+  never run and restarted the whole sweep: full refresh, division crawl, elite crawl, and a model refit.
+- **Bug:** the refit test compared `fittedOn` (games with full zone ratings) with `Object.keys(db.reports).length`
+  (every stored report). With ≥20 reports lacking zones — normal for cup/friendly pages — it was true on every
+  pass, so the 1008-point `calibrateModel` grid (~0.6–2 s of blocking JS on 580 games) ran on every page.
+- **Fix:** `learn()` is gated at `LEARN_EVERY` (15 min) and compares `fullGames().length` with `fittedOn`;
+  `lastPilotAt` is saved before the pass starts and a boot inside `PILOT_EVERY` (5 min) does not restart it;
+  `refreshAll` and `crawlDivision` resume instead of re-fetching (per-page 10-min marks, 20-h team fixtures).
+- **Data:** none — no fresh harvest since 01/11, so the fitted constants are unchanged.
+
 ## 2026-11-21 — no change (v0.25.0 stays)
 - **Data:** no fresh harvest (browser pane closed); local data unchanged since 01/11 — 99 reports, 2 decisions, 1 graded match (model Brier 0.001 vs pundits 0.639). Refit identical (BASE 5.95, K_BEAT 1.03, K_GK 1.32, K_MID 7.39; −253.4 vs −455.2 constant-rate); only the timestamp moved, not committed.
 - **Not changed:** nothing new to test; weather still <30 games per condition, advanced tactics still confounded by team strength.

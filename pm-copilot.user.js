@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.0
+// @version      0.25.1
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.0';
+  const VERSION = '0.25.1';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -928,13 +928,19 @@
     events: () => '/eventos.asp',
   };
 
-  async function refreshAll(progress) {
+  async function refreshAll(progress, { force = false } = {}) {
     const log = [];
+    // a page change mid-refresh restarts the sweep (the timestamp is written at the end); a page read in the last
+    // few minutes is skipped so an interrupted refresh resumes instead of fetching everything again
+    const done = (db.refreshPages = db.refreshPages || {});
     for (const [k, f] of Object.entries(PAGES)) {
+      if (!force && done[k] && now() - done[k] < 10 * 60e3) { log.push(`${k}: read ${Math.round((now() - done[k]) / 60e3) || 1} min ago`); continue; }
       progress(`Reading ${k}…`);
       let got = null;
       try { got = await grab(f()); log.push(got || `${k}: nothing recognised`); } catch (e) { log.push(`${k}: ${e.message}`); }
       if (k === 'squad' && !got) logAction('refresh', 'Squad page not read — the plan is using an old squad', false);
+      done[k] = now();
+      save();
       await sleep(150);
     }
     const reps = (db.fixtures?.list || []).filter(f => f.reportId && !db.reports[f.reportId]);
@@ -3236,7 +3242,10 @@
     const teams = [...new Map($$('a[href*="ver_equipa.asp?equipa="]', doc).map(a => [param(a.getAttribute('href'), 'equipa'), clean(a.textContent)])).entries()];
     for (const [id, name] of teams) {
       progress(`Division: ${name}…`);
-      try { await grab(`/calendario.asp?action=equipa&equipa=${id}`, { teamName: name }); } catch { /* next team */ }
+      // the sweep used to restart from the first team when the tab changed mid-crawl (the timestamp is only
+      // written at the end); stored fixtures make an interrupted crawl resume where it stopped
+      const t0 = db.teams['t' + id];
+      if (!t0?.fixturesAt || now() - t0.fixturesAt > 20 * 3600e3) { try { await grab(`/calendario.asp?action=equipa&equipa=${id}`, { teamName: name }); } catch { /* next team */ } }
       const t = db.teams['t' + id];
       if (t && (!t.rosterAt || now() - t.rosterAt > 3 * 86400e3)) { try { await grab(`/ver_equipa.asp?equipa=${id}&vjog=1`, { teamName: name }); } catch { /* optional */ } }
       if (t && (!t.botAt || now() - t.botAt > 7 * 86400e3)) { try { await grab(`/ver_equipa.asp?equipa=${id}`, { teamName: name }); } catch { /* optional */ } }
@@ -3299,6 +3308,7 @@
 
   // Refit the match model on every report with full zone ratings (same likelihood as model/fit.js).
   const fullZones = s => s?.zones && ['def', 'mid', 'att'].every(k => LANES.every(l => isFinite(s.zones[k]?.[l]))) && isFinite(s.zones.gk);
+  const fullGames = () => Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
   const logPois = (l, k) => { let f = 0; for (let i = 2; i <= k; i++) f += Math.log(i); return -l + k * Math.log(l) - f; };
   function calibrateModel() {
     const games = Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
@@ -3449,17 +3459,27 @@
       growthN: sum(Object.values(samples).map(s => s.length)),
     };
   }
-  async function learn(progress = () => {}) {
-    if (!db.divisionCrawledAt || now() - db.divisionCrawledAt > 20 * 3600e3) await crawlDivision(progress);
-    if (!db.eliteAt || now() - db.eliteAt > 7 * 86400e3) { await crawlElite(progress); db.model = { ...db.model, fittedAt: 0 }; } // refit on the new data
+  const LEARN_EVERY = 15 * 60e3;
+  async function learn(progress = () => {}, { force = false } = {}) {
+    // Learning is daily work but the autopilot runs on every page load. The gates below are hours long; this one
+    // stops a page change a minute later from redoing the cheap-but-not-free refits. (The old refit test compared
+    // fittedOn — games with full zone ratings — with the number of stored reports, so a few unscored reports made
+    // it refit the 1008-point grid on every pass.)
+    if (force || !db.learnedAt || now() - db.learnedAt > LEARN_EVERY) {
+      if (!db.divisionCrawledAt || now() - db.divisionCrawledAt > 20 * 3600e3) await crawlDivision(progress);
+      if (!db.eliteAt || now() - db.eliteAt > 7 * 86400e3) { await crawlElite(progress); db.model = { ...db.model, fittedAt: 0 }; } // refit on the new data
+      learnBlend();
+      learnATs();
+      learnATValue();
+      progress('Calibrating…');
+      if (!db.model?.fittedAt || now() - db.model.fittedAt > 20 * 3600e3 || (db.model.fittedOn || 0) + 20 <= fullGames().length) { learnRating(); learnLanes(); calibrateModel(); learnShapes(); }
+      else if (!db.model?.shapeFx) learnShapes();
+      db.learnedAt = now();
+      save();
+    }
+    // no network, no fitting: capture training gains and grade any finished match on every pass
     recordGrowth();
     gradeMatches();
-    learnBlend();
-    learnATs();
-    learnATValue();
-    progress('Calibrating…');
-    if (!db.model?.fittedAt || now() - db.model.fittedAt > 20 * 3600e3 || (db.model.fittedOn || 0) + 20 <= Object.keys(db.reports).length) { learnRating(); learnLanes(); calibrateModel(); learnShapes(); }
-    else if (!db.model?.shapeFx) learnShapes();
   }
   const today = () => new Date().toISOString().slice(0, 10);
 
@@ -3518,10 +3538,14 @@
     return out;
   }
   let piloting = false;
+  const PILOT_EVERY = 5 * 60e3; // a page load inside this window doesn't restart the autopilot
   async function autoPilot({ forceOrders = false } = {}) {
     if (piloting) return;
     piloting = true;
+    // persisted at once: the pass can take minutes, and a navigation mid-run used to leave the start time
+    // unwritten — every new page then believed the autopilot had never run and started the whole sweep again
     db.lastPilotAt = now();
+    save();
     const step = async (name, fn) => { try { setStatus(name + '…'); await fn(); } catch (e) { logAction(name, e.message, false); } };
     try {
       if (db.prefs.autoRefresh && (!db.lastRefresh || now() - db.lastRefresh > 2 * 3600e3)) await step('Refreshing data', () => refreshAll(setStatus));
@@ -4060,7 +4084,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     if (t.dataset.me) { setMe(t.dataset.me); return render(); }
     switch (t.dataset.act) {
       case 'close': return setOpen(false);
-      case 'refresh': return runBusy(refreshAll, 'Refreshing');
+      case 'refresh': return runBusy(p => refreshAll(p, { force: true }), 'Refreshing');
       case 'scout': return runBusy(scoutOpponent, 'Scouting');
       case 'scan': return runBusy(runScan, 'Scanning market');
       case 'pilot': return autoPilot({ forceOrders: false });
@@ -4111,10 +4135,10 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     if (/titulares/i.test(location.pathname)) ordersContext();
     if (/procurar/i.test(location.pathname) && msg) { badgeMarketRows(); setOpen(true); }
     if (msg && panel.classList.contains('open')) render();
-    autoPilot().catch(e => console.warn('[PM Copilot] autopilot', e));
+    if (now() - (db.lastPilotAt || 0) > PILOT_EVERY) autoPilot().catch(e => console.warn('[PM Copilot] autopilot', e));
   }
   boot();
-  setInterval(() => { if (!document.hidden || now() - (db.lastPilotAt || 0) > 3600e3) { db.lastPilotAt = now(); autoPilot().catch(e => console.warn('[PM Copilot] autopilot', e)); } }, 30 * 60e3);
+  setInterval(() => { if (!document.hidden || now() - (db.lastPilotAt || 0) > 3600e3) autoPilot().catch(e => console.warn('[PM Copilot] autopilot', e)); }, 30 * 60e3);
   if (GM_getValue('pmc_open', false)) setOpen(true);
   if (window.__PMC_TEST) window.__PMC_TEST.version = VERSION;
   if (window.__PMC_TEST) window.__PMC_TEST.api = { db: () => db, ingest, fetchDoc, grab, parseSkillPlayers, computePlan, trainingAdvice, clubAdvice, staffAdvice, scoutOpponent, refreshAll, calibration, snapshot, render, setOpen, planEvents, lectureChoice, autoPilot, applyOrders, autoEvents, autoLecture, autoRenew, autoTraining, trainingDue, formationTable, systemPlan, crawlElite, learnATValue, atFx, atWorkRate, depthGains, qualityOf, qualityBy, xiGains, projectSkills, healthCheck, learnBlend, shown, applyUpcoming, verifyBoard, fetchValues, learnATs, motsSeason, seasonTable, parseStandingsPage, squadPool, withTalents, slotImpact, talentBonus, staffTrainingTarget, prep, rankCandidates, badgeMarketRows, valuePath, learn, calibrateModel, gradeMatches, learnSummary, recordGrowth, recordDecision, scanMarket, runScan, recruitBoard, fairPriceModel, searchUrl, specialityPlan, youthMoves, autoYouth, autoSpeciality, goalRate, motsPlan, learnShapes, learnRating, learnLanes, attackLanes, slotScore, zonesFor, toStars, calibration, ROLE_W };
