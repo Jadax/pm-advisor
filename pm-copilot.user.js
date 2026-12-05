@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.1
+// @version      0.25.2
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.1';
+  const VERSION = '0.25.2';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -2398,22 +2398,31 @@
     const w = slots.map(sl => impact.at(sl, 2));
     const T = db.training?.rows || [];
     const squad = (db.squad?.players || []).filter(p => p.tier !== 3).map(p => plan.pool.find(q => q.id === p.id) || { ...p, potential: matchPlayer(p.name, T, p.id)?.potential, rate: playerRate(p.id, matchPlayer(p.name, T, p.id)?.potential).rate });
-    // rating of a player at every slot, every season (skills projected for his own line's training)
+    // Rating of a player at every slot, every season. Season 0 is exactly what the match plan plays today:
+    // slotScore (form, fitness, experience, side) with no talent bonus — bestXI adds no talents either, so the
+    // board must not ([0.25.2] the board used raw skills + talent here and promised starts the XI never gave:
+    // a bought forward in Bad form on the wrong side was "an upgrade" on paper and a substitute on the pitch).
     const grid = p => {
       const path = projectSkills(p, p.line || 'M', H);
-      return path.map(st => slots.map(sl => roleSkill({ sk: st.sk }, sl.line) * posFactor(p, sl) + talentBonus(p.talent, plan, sl.line)));
+      return path.map((st, i) => slots.map(sl => i === 0 ? slotScore(p, sl) : roleSkill({ sk: st.sk }, sl.line) * posFactor(p, sl) + talentBonus(p.talent, plan, sl.line)));
     };
     const G = squad.map(grid);
+    // today's assignment is unweighted, the same rule bestXI uses (a weighted one could start a man the XI doesn't);
+    // later seasons are weighted by how much each slot decides matches
+    const nowBest = rows => {
+      const asg = hungarian(slots.map((sl, i) => rows.map(R => 40 - R[0][i])));
+      return { val: sum(slots.map((sl, i) => rows[asg[i]][0][i])), asg };
+    };
     const best = (rows, season) => {
       const asg = hungarian(slots.map((sl, i) => rows.map(R => 40 - w[i] * R[season][i])));
       return { val: sum(slots.map((sl, i) => w[i] * rows[asg[i]][season][i])), asg };
     };
-    const base = Array.from({ length: H + 1 }, (_, season) => best(G, season));
+    const base = Array.from({ length: H + 1 }, (_, season) => (season ? best(G, season) : nowBest(G)));
     const left = seasonLeft();
     return cands.map(c => {
       const rows = [...G, grid(c)], ci = rows.length - 1;
-      const gains = [], now = best(rows, 0);
-      for (let season = 0; season <= H; season++) gains.push((season ? best(rows, season).val : now.val) - base[season].val);
+      const now = nowBest(rows), gains = [now.val - base[0].val];
+      for (let season = 1; season <= H; season++) gains.push(best(rows, season).val - base[season].val);
       const si = now.asg.indexOf(ci); // the slot he takes today (−1: doesn't make the XI)
       const out = si >= 0 ? squad[base[0].asg[si]] : null; // who held that slot
       const dropped = base[0].asg.map(k => squad[k]).find(p => !now.asg.some(k => k < squad.length && squad[k].id === p.id));
@@ -2426,7 +2435,7 @@
   function depthGains(plan, impact, cands) {
     const slots = plan.best.xi.map(x => x.slot), w = slots.map(sl => impact.at(sl, 2));
     const squad = (db.squad?.players || []).filter(p => p.tier !== 3);
-    const row = p => slots.map(sl => roleSkill(p, sl.line) * posFactor(p, sl) + talentBonus(p.talent, plan, sl.line));
+    const row = p => slots.map(sl => slotScore(p, sl)); // condition included, like the XI he'd cover
     const G = squad.map(row);
     const best = rows => { if (rows.length < slots.length) return -Infinity; const asg = hungarian(slots.map((sl, i) => rows.map(R => 40 - w[i] * R[i]))); return sum(slots.map((sl, i) => w[i] * rows[asg[i]][i])); };
     const outs = plan.best.xi.map(x => squad.findIndex(p => p.id === x.p.id)).filter(i => i >= 0);
@@ -2798,7 +2807,7 @@
         db.prep = db.prep || {};
         const p = (db.prep[key] = db.prep[key] || {});
         status.push({ opp, date, key });
-        if (p.early?.sig === sig || p.orders?.saved) continue; // up to date, or already done as the next match
+        if ((p.early?.sig === sig && p.early.saved) || (p.orders?.sig === sig && p.orders.saved)) continue; // up to date and saved
         const dplan = { ...plan, mots: plan.mots && { ...plan.mots, use: false } };
         const res = await withFrame(g.url, lineupReady, async ctx => { const r = applyPlan(dplan, ctx); return { ...r, saved: r.xiOk ? await saveOrders(ctx) : false }; });
         p.early = { sig, at: now(), saved: res.saved };
@@ -2852,13 +2861,16 @@
   }
 
   // Match orders: live page if we're on it, otherwise a hidden frame.
-  async function applyOrders({ force = false } = {}) {
-    if (scoutStale()) await scoutOpponent(() => {});
+  async function applyOrders({ force = false, quick = false } = {}) {
+    if (scoutStale() && !quick) await scoutOpponent(() => {});
     const plan = computePlan();
     if (plan.error) throw new Error(plan.error);
     const sig = planSignature(plan);
     const p = prep();
-    if (!force && p.orders?.sig === sig) return null; // already applied — keep manual tweaks
+    // Skipped only when the plan is unchanged AND the last write really landed. A failed save used to stamp the
+    // signature anyway, so it was never retried and a new signing could sit outside the orders indefinitely.
+    const settled = p.orders && p.orders.sig === sig && !p.orders.failed?.length && (p.orders.saved || !db.prefs.autoSave);
+    if (!force && settled) return null; // already applied — keep manual tweaks
     const run = async ctx => {
       const res = applyPlan(plan, ctx);
       const saved = res.xiOk && db.prefs.autoSave ? await saveOrders(ctx) : false;
@@ -2937,7 +2949,7 @@
   async function trainingDue() {
     await grab('/treinos.asp?equipa=A');
     const ids = new Set((db.squad?.players || []).map(p => p.id));
-    if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab('/plantel.asp');
+    if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const off = trainingAdvice().rows.some(r => r.mismatch);
     const am = db.training?.amFitness != null && db.training.amFitness !== AM_FITNESS;
     return off || am || !db.trainingAppliedAt || now() - db.trainingAppliedAt > 12 * 3600e3;
@@ -3548,16 +3560,21 @@
     save();
     const step = async (name, fn) => { try { setStatus(name + '…'); await fn(); } catch (e) { logAction(name, e.message, false); } };
     try {
+      /* Match orders first, on the data we already have. The refresh/learning/market work below can take
+       * minutes, and a tab closed halfway through it left the game playing an old XI for days: the buys were
+       * in the squad, the plan had them, the saved orders never did. A signing needs a squad no older than
+       * 10 min and his own page (form, talent, integration) before the plan can place him. */
+      if (!db.squad?.at || now() - db.squad.at > 10 * 60e3) await step('Squad', () => grab(PAGES.squad()));
+      for (const p of (db.squad?.players || []).filter(p => p.id && p.tier !== 3 && !db.details[p.id])) { await step('New player', () => grab('/ver_jogador.asp?jog_id=' + p.id)); await sleep(120); }
+      const nextFresh = db.next?.at && now() - db.next.at < 6 * 3600e3;
+      if (db.next && nextFresh && db.prefs.autoApply) await step('Match orders', () => applyOrders({ force: forceOrders, quick: true }));
       if (db.prefs.autoRefresh && (!db.lastRefresh || now() - db.lastRefresh > 2 * 3600e3)) await step('Refreshing data', () => refreshAll(setStatus));
       if (db.prefs.autoRefresh && scoutStale()) await step('Scouting', () => scoutOpponent(setStatus));
       if (db.prefs.autoLearn) await step('Learning', () => learn(setStatus)); // recalibrate before any decision
       if (db.prefs.autoLearn && (!db.scan?.at || now() - db.scan.at > 12 * 3600e3)) await step('Market scan', () => runScan(setStatus));
       else if (db.prefs.autoLearn && db.scan && now() - (db.scan.verifiedAt || 0) > 2 * 3600e3) await step('Checking shortlist', () => verifyBoard(setStatus));
       if (db.prefs.autoYouth && (!db.youthCheckedAt || now() - db.youthCheckedAt > 12 * 3600e3)) await step('Youth team', autoYouth); // before orders: it changes who is available
-      // a signing (or sale) must reach the plan before orders are made: squad at most 30 min old, and a new
-      // player's own page (form, talent, integration) read at once
-      if (!db.squad?.at || now() - db.squad.at > 30 * 60e3) await step('Squad', () => grab(PAGES.squad()));
-      for (const p of (db.squad?.players || []).filter(p => p.id && p.tier !== 3 && !db.details[p.id])) { await step('New player', () => grab('/ver_jogador.asp?jog_id=' + p.id)); await sleep(120); }
+      // the refresh may have moved the squad, the opponent or the plan — apply again (cheap: skipped when the signature matches)
       if (db.next && db.prefs.autoApply) await step('Match orders', () => applyOrders({ force: forceOrders }));
       if (db.next && db.prefs.autoApply && db.prefs.autoSave) await step('Later matches', applyUpcoming);
       if (db.next) recordDecision();
@@ -3848,6 +3865,25 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
   }
 
   /* ---------- Squad (incl. contracts) ---------- */
+  /* Why a squad player is not in the planned XI: the best rating the plan gives him at the shape's slots
+   * (condition and side included, exactly like bestXI) and what adding him would change today. Answers
+   * "he's better, why is he on the bench?" — with the factors that cost him. */
+  function benchGap(p, plan) {
+    const b = plan?.best;
+    if (!b) return null;
+    const slots = b.xi.map(x => x.slot);
+    const mine = slots.map((s, i) => ({ s, v: slotScore(p, s), holder: b.xi[i] })).filter(x => x.s.line === (p.line || 'M')).sort((a, b2) => b2.v - a.v)[0];
+    if (!mine) return { noSlot: true };
+    const rows = plan.pool.map(q => slots.map(s => slotScore(q, s)));
+    const solve = M => { if (M.length < slots.length) return -Infinity; const asg = hungarian(slots.map((s, i) => M.map(R => 40 - R[i]))); return sum(slots.map((s, i) => M[asg[i]][i])); };
+    const gain = solve([...rows, slots.map(s => slotScore(p, s))]) - solve(rows);
+    const why = [];
+    const fi = FORM_SCALE.findIndex(x => norm(x) === norm(p.form || ''));
+    if (fi >= 0 && fi !== 2) why.push(`form ${p.form} (${Math.round((Math.exp(0.04 * (fi - 2)) - 1) * 100)}%)`);
+    if (isFinite(p.fit) && p.fit < 95) why.push(`fitness ${p.fit}% (${Math.round((fitFactor(p.fit) - 1) * 100)}%)`);
+    if (p.sides && !p.sides.includes(mine.s.lane)) why.push(`${mine.s.code} is out of side (−10%)`);
+    return { slot: mine.s.code, gain, holder: mine.holder?.p.name, why };
+  }
   function viewSquad() {
     if (!db.squad) return `<div class="empty">No squad yet.<div style="margin-top:8px"><button class="btn p" data-act="pilot">Fetch everything</button></div></div>`;
     const plan = computePlan();
@@ -3859,8 +3895,9 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     all.sort((a, b) => (LINE_ORDER[a.line] ?? 9) - (LINE_ORDER[b.line] ?? 9) || roleSkill(b, b.line || 'M') - roleSkill(a, a.line || 'M'));
     let h = sec('squad', 'Squad', `<table><tr><th>Player</th><th>Pos</th><th class="n">Age</th><th class="n">Fit</th><th class="n">Rtg</th><th class="n" title="Projected rating at 26">@26</th><th class="n">Yrs</th><th></th></tr>${all.map(p => {
       const f = p.t?.fit;
-      return `<tr class="${ex.has(p.name) ? 'off' : ''}"><td>${esc(p.name)}<div class="xs mut">${[p.t?.quality, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form].filter(Boolean).map(esc).join(' · ')}</div></td><td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td><td class="n">${p.age ?? ''}</td><td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td><td class="n">${f1(roleSkill(p, p.line || 'M'))}</td><td class="n">${(() => { const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan); const d = v.at26 - v.now; return `${f1(v.at26)}${d > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d)}</div>` : ''}`; })()}</td><td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td><td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td></tr>`;
-    }).join('')}</table><div class="xs mut" style="margin-top:6px">“out” leaves a player out of the next match only (he’s back automatically after it). Rtg = weighted position skills (0–20).</div>`, { right: `${pool.length} available` });
+      const g = !inXI.has(p.name) && pool.some(q => q.name === p.name) ? benchGap(p, plan) : null;
+      return `<tr class="${ex.has(p.name) ? 'off' : ''}"><td>${esc(p.name)}<div class="xs mut">${[p.t?.quality, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form].filter(Boolean).map(esc).join(' · ')}</div></td><td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td><td class="n">${p.age ?? ''}</td><td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td><td class="n">${f1(roleSkill(p, p.line || 'M'))}</td><td class="n">${(() => { const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan); const d = v.at26 - v.now; return `${f1(v.at26)}${d > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d)}</div>` : ''}`; })()}</td><td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td><td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : g ? `<span class="xs mut" title="${esc(g.noSlot ? 'The planned shape has no slot in his line' : `${g.gain >= 0 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)} XI points today${g.holder ? ' (in slot for ' + g.holder + ')' : ''}${g.why.length ? ' — ' + g.why.join(' · ') : ' — just below the starter'}`)}">${esc(g.noSlot ? 'no slot' : `${g.slot} ${g.gain >= -0.049 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)}`)}</span>` : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td></tr>`;
+    }).join('')}</table><div class="xs mut" style="margin-top:6px">“out” leaves a player out of the next match only (he’s back automatically after it). Rtg = weighted position skills (0–20). A non-starter’s mark is his best slot in the plan and what playing him would change the XI by today — condition, fitness and side already counted; hover for the reason.</div>`, { right: `${pool.length} available` });
     const Y = youthMoves(plan);
     const yt = [
       ...Y.back.map(({ p, ok, why }) => ({ lvl: ok ? 'warn' : 'info', t: ok ? `${p.name} (${p.age}) isn't in the XI — back to the youth team for full training every league round${db.prefs.autoYouth ? ' (autopilot does it)' : ''}. He can be promoted again any time.` : `${p.name} (${p.age}) could go back to the youth team for full training, but stays: ${why}.` })),

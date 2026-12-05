@@ -2,6 +2,27 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-05 — v0.25.2: signings not in the XI
+
+- **Found (live site, signed in):** the game's saved orders for 05/12 @ ases e duques had Farag (CM) and
+  Rymarz (CF); today's plan has **Zapata** (CM, 14.39) and **Brekhun** (CF, 12.94 vs Rymarz 11.29). Both buys
+  are in the squad, the training page and the lineups dropdown — the plan just never reached the saved orders.
+- **Cause:** the whole pass ran orders last, after refresh + scouting + learning + market scan (minutes). A tab
+  closed or navigated halfway through left the game on an old XI, and orders are only re-applied when the plan
+  signature changes. Also `trainingDue` re-read the squad as `/plantel.asp` (whatever view the browser last
+  used) instead of the Skills view — a silent stale squad path.
+- **Fixed:** the squad, new players' pages and the next match's orders now run **first** (quick: no scouting),
+  then the refresh/learning work, then orders again if the refresh moved the plan. A squad read older than
+  10 min is refreshed before planning (was 30). A failed save no longer stamps the signature (it was never
+  retried). Squad read in `trainingDue` uses `filtro=1`.
+- **Board vs XI:** "XI gain today" and the market badges rated players on raw skills + talent (no form,
+  fitness, experience, side) and on a slot-impact-weighted assignment, so the board could promise a start the
+  XI never gave — a bought forward in Bad form on the wrong side was "an upgrade" on paper. Season 0 now uses
+  `slotScore` and the same unweighted assignment as `bestXI`; later seasons keep the weighted value.
+- **UI:** a non-starter now shows his best planned slot and what playing him would change today, with the
+  factors (form, fitness, out-of-side) in the tooltip — answers "he's better, why is he on the bench?".
+- **Data:** live squad read 05/12 (18 players); no fresh report harvest yet.
+
 ## 2026-12-04 — v0.25.1: learning ran on every page load
 
 - **Bug:** `boot()` starts the autopilot on every page, and `autoPilot()` wrote `lastPilotAt` only in its `finally`.
