@@ -2,6 +2,20 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-05 — v0.26.0: cleanup pass (no behaviour change)
+
+- **Duplication removed:** `DENOM_ALT()` is now the only grade alternation (DENOM_RE, firstGrade, potGrades,
+  the player-page reader); `fullGames()` is used by `calibrateModel`, `learnShapes` and `learnATValue`;
+  `assignSlots(slots, rows, w)` replaces the three hand-rolled Hungarian blocks (XI, squad depth, bench mark).
+- **Dead code:** `POS_KEY` (left over from the lineup parser) and `isLive` removed. Everything else is referenced.
+- **Readability:** file header with the section order; `SEARCH_BASE`, `TALENT_AT`, `AT_CONFIRM` and the test API
+  are multi-line and grouped; `viewMatch`'s advanced-tactics and attitude blocks are named functions;
+  `viewSquad`'s row and the five Scout row builders are named functions with local formatters.
+- **Hardening:** `crawlDivision`/`crawlElite` no longer stamp "done" when the game answered with the login page
+  (they retry instead of skipping for 20 h / 7 d); the unhappy-player advice quotes Affected Quality when read.
+- **Checked:** `node --check`; the offline harness (live squad) returns the same XI, MOTS table and timings as
+  v0.25.5; the test-API surface is byte-for-byte the same set of names.
+
 ## 2026-12-05 — v0.25.5: cup matches were invisible to the next-match parser
 
 - **Root cause of "my buys are not in the next match":** the next match is a **PManager Pre-Season Cup tie**

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.5
+// @version      0.26.0
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,8 +23,27 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.5';
+  const VERSION = '0.26.0';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+  /* =========================================================================
+   * PM Copilot — one IIFE. Sections, in file order (grep the banner text):
+   *   1  Utilities + storage ............ esc/num/ago, db load/save
+   *   2  Game knowledge ................. SKILLS, ROLE_W, DENOMS, STYLES, PASS_FX
+   *   3  Grid + page parsers ............ parseSkillPlayers, parse*Page, ROUTES/ingest
+   *   4  Name matching .................. nameScore, matchPlayer
+   *   5  Opponent scouting .............. scoutOpponent, opponentModel
+   *   6  Tactical model ................. roleSkill/slotScore, bestXI, simulate, computePlan
+   *   7  MOTS ........................... motsPlan, seasonTable
+   *   8  Advisors ....................... trainingAdvice, clubAdvice, staffAdvice
+   *   9  Training history + value ....... recordGrowth, projectSkills, valuePath
+   *  10  Transfers ...................... scanMarket, recruitBoard, runScan
+   *  11  Game actions ................... applyPlan/applyOrders, autoTraining, autoEvents
+   *  12  Learning ....................... learn, calibrateModel, gradeMatches
+   *  13  Autopilot + health check ....... autoPilot, healthCheck
+   *  14  UI ............................. render, view*, row builders
+   *  15  Boot ........................... page ingest, schedule, test API
+   * ======================================================================= */
 
   /* =========================================================================
    * Utilities
@@ -136,9 +155,10 @@
   const LANES = ['L', 'C', 'R'];
   const MIRROR = { L: 'R', C: 'C', R: 'L' };
   const DENOMS = ['Terrible', 'Very Bad', 'Bad', 'Low', 'Passable', 'Good', 'Very Good', 'Excellent', 'Formidable', 'World Class'];
-  const DENOM_RE = new RegExp('^(?:[↑↓–—\\-+]\\s*)?(' + DENOMS.slice().sort((a, b) => b.length - a.length).join('|') + ')$', 'i');
+  const DENOM_ALT = () => DENOMS.slice().sort((a, b) => b.length - a.length).join('|');
+  const DENOM_RE = new RegExp('^(?:[↑↓–—\\-+]\\s*)?(' + DENOM_ALT() + ')$', 'i');
   const denomIdx = d => DENOMS.findIndex(x => norm(x) === norm(d));
-  const firstGrade = t => (String(t || '').match(new RegExp('^(' + DENOMS.slice().sort((a, b) => b.length - a.length).join('|') + ')', 'i')) || [])[1] || null;
+  const firstGrade = t => (String(t || '').match(new RegExp('^(' + DENOM_ALT() + ')', 'i')) || [])[1] || null;
   const SLOT_CODES = { D: { L: 'LB', C: 'CD', R: 'RB' }, M: { L: 'LM', C: 'CM', R: 'RM' }, F: { L: 'LF', C: 'CF', R: 'RF' } };
   const slotFromCode = code => {
     if (code === 'GK') return { line: 'GK', lane: 'C', code };
@@ -699,7 +719,6 @@
   }
 
   // Starting Eleven page is built client-side, so only the live document works.
-  const POS_KEY = { gr: 'GK', de: 'LB', dd: 'RB', me: 'LM', md: 'RM', ae: 'LF', ad: 'RF' };
   function parseLineupPage(doc) {
     const ps = $$('.football-table .player[data-player]', doc);
     if (!ps.length) return null;
@@ -712,7 +731,6 @@
   }
 
   // Our own player pages: form, experience, professionalism (feed the model + captain choice).
-  const DENOM_ALT = () => DENOMS.slice().sort((a, b) => b.length - a.length).join('|');
   const potGrades = ft => ({ now: (ft.match(new RegExp('Potential\\s+(' + DENOM_ALT() + ')(?!\\w)', 'i')) || [])[1] || null, next: (ft.match(new RegExp('Potential\\s*\\(next season\\)\\s*(' + DENOM_ALT() + ')', 'i')) || [])[1] || null });
   function parsePlayerPage(doc, u) {
     const id = u.searchParams.get('jog_id');
@@ -731,7 +749,7 @@
       save();
       return `Scouted skills for ${Object.keys(sk).length} attributes`;
     }
-    const g = k => (ft.match(new RegExp(k + '\\s+(' + DENOMS.slice().sort((a, b) => b.length - a.length).join('|') + ')', 'i')) || [])[1] || null;
+    const g = k => (ft.match(new RegExp(k + '\\s+(' + DENOM_ALT() + ')', 'i')) || [])[1] || null;
     db.details[id] = {
       form: (ft.match(/\bForm\s+(Very Bad|Very Good|Bad|Normal|Good)/i) || [])[1] || null, experience: g('Experience'), professionalism: g('Professionalism'), penalties: g('Penalties'),
       integration: g('Team Integration'),
@@ -1141,12 +1159,18 @@
     return f;
   }
 
+  // Slot assignment with optional per-slot weights (Hungarian minimises, so cost = 40 − value). One rule for the
+  // starting XI (unweighted), squad-depth checks and the "why is he on the bench" mark.
+  function assignSlots(slots, rows, w = null) {
+    const asg = hungarian(slots.map((s, i) => rows.map(R => 40 - (w ? w[i] : 1) * R[i])));
+    return { asg, val: sum(slots.map((s, i) => (w ? w[i] : 1) * rows[asg[i]][i])) };
+  }
   function bestXI(players, form) {
     const slots = slotsFor(form);
     if (players.length < 11) return null;
-    const S = slots.map(s => players.map(p => slotScore(p, s)));
-    const asg = hungarian(S.map(r => r.map(x => 40 - x)));
-    return slots.map((s, i) => ({ slot: s, p: players[asg[i]], score: S[i][asg[i]] }));
+    const P = players.map(p => slots.map(s => slotScore(p, s))); // player rows: P[player][slot]
+    const { asg } = assignSlots(slots, P);
+    return slots.map((s, i) => ({ slot: s, p: players[asg[i]], score: P[asg[i]][i] }));
   }
 
   function zonesFor(xi) {
@@ -1220,7 +1244,17 @@
 
   // The game's commentary says when a side's advanced tactic is working (phrases read off 79 division reports,
   // 2026-11-15), and announces a Match of the Season ("played at 200%").
-  const AT_CONFIRM = { keeping: /goal-keeper of .* style is confusing/i, longShots: /able to use their long shots/i, marking: /marking style applied/i, oneOnOne: /winning the majority of one-on-one/i, firstTime: /first-time shots ability/i, counter: /dangerous counter-attacks/i, highBalls: /playing the high ball very well/i, pressing: /pressing made by/i, offside: /in offside frequently/i };
+  const AT_CONFIRM = {
+    keeping: /goal-keeper of .* style is confusing/i,
+    longShots: /able to use their long shots/i,
+    marking: /marking style applied/i,
+    oneOnOne: /winning the majority of one-on-one/i,
+    firstTime: /first-time shots ability/i,
+    counter: /dangerous counter-attacks/i,
+    highBalls: /playing the high ball very well/i,
+    pressing: /pressing made by/i,
+    offside: /in offside frequently/i,
+  };
   const MOTS_MSG = /played at 200%/i;
   const AT_KEYS = Object.keys(AT_CONFIRM);
   // which advanced tactics a side had on, from the report's stats table
@@ -1289,6 +1323,9 @@
     return o;
   }
   const MOTS_STARS = 0.9;
+  // A report we can learn from: both sides with the engine's full zone ratings (the score is checked by callers).
+  const fullZones = s => s?.zones && ['def', 'mid', 'att'].every(k => LANES.every(l => isFinite(s.zones[k]?.[l]))) && isFinite(s.zones.gk);
+  const fullGames = () => Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
 
   const PREF_W = { Normal: {}, Left: { L: 1.35 }, Right: { R: 1.35 }, Center: { C: 1.35 }, 'Attack on wings': { L: 1.2, R: 1.2 }, 'Center/Left': { C: 1.15, L: 1.15 }, 'Center/Right': { C: 1.15, R: 1.15 } };
   // Works in match-engine star units. BASE/K_* are fitted (Poisson likelihood) on real reports:
@@ -1411,7 +1448,7 @@
   // Each shape's goals for/against relative to the model across the division's reports, shrunk toward 1.
   const SHAPE_PRIOR = 8; // goals of prior weight
   function learnShapes() {
-    const games = Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
+    const games = fullGames();
     const acc = {};
     for (const r of games) r.sides.forEach((s, i) => {
       const o = r.sides[1 - i];
@@ -1444,8 +1481,7 @@
   const confirmedATs = s => Object.values(AT_CONFIRM).filter(re => re.test((s.atMsgs || []).join(' '))).length;
   function learnATValue() {
     const rows = [];
-    for (const r of Object.values(db.reports)) {
-      if (!r.score || r.sides?.length !== 2 || !r.sides.every(x => fullZones(x) && x.moves)) continue;
+    for (const r of fullGames().filter(x => x.sides.every(s => s.moves))) {
       const m = o => (o.L + o.C + o.R) / 3;
       for (let i = 0; i < 2; i++) { const a = r.sides[i], d = r.sides[1 - i]; rows.push({ g: r.score[i], x: [1, m(a.zones.att), m(d.zones.def), m(a.zones.mid) - m(d.zones.mid), d.zones.gk || 0, i === 0 ? 1 : 0, confirmedATs(a), confirmedATs(d)] }); }
     }
@@ -2094,7 +2130,19 @@
    * Passing specialists: +2 in their passing, 0 in Mixed, −2 otherwise. Style-minded: +2/−2 Attacking/Defensive.
    * AT specialists: only while that AT is on, +2 to its two skills and −2 global skill. Fast/Strong swing with the
    * weather (≈0 on average); Aggressive/Coward follow hard/soft tackling (we play normal); Sore Loser evens out. */
-  const TALENT_AT = { 'low pressing': ['pressing', 'Low', ['TCK']], 'high pressing': ['pressing', 'High', ['SPE', 'PAS']], 'offside trap': ['offside', true, ['POS', 'SPE']], 'counter attack': ['counter', true, ['PAS', 'SPE']], 'high balls': ['highBalls', true, ['HEA', 'STR']], 'one on one': ['oneOnOne', true, ['TEC', 'STR']], 'zonal marking': ['marking', 'Zonal', ['SPE', 'TCK']], 'man-to-man': ['marking', 'Man to Man', ['STR', 'TCK']], 'long-shots': ['longShots', true, ['FIN', 'TEC']], 'first-time': ['firstTime', true, ['FIN', 'HEA']] };
+  // Talent name → the advanced tactic it feeds, the setting that makes it pay, and the skills it lifts.
+  const TALENT_AT = {
+    'low pressing': ['pressing', 'Low', ['TCK']],
+    'high pressing': ['pressing', 'High', ['SPE', 'PAS']],
+    'offside trap': ['offside', true, ['POS', 'SPE']],
+    'counter attack': ['counter', true, ['PAS', 'SPE']],
+    'high balls': ['highBalls', true, ['HEA', 'STR']],
+    'one on one': ['oneOnOne', true, ['TEC', 'STR']],
+    'zonal marking': ['marking', 'Zonal', ['SPE', 'TCK']],
+    'man-to-man': ['marking', 'Man to Man', ['STR', 'TCK']],
+    'long-shots': ['longShots', true, ['FIN', 'TEC']],
+    'first-time': ['firstTime', true, ['FIN', 'HEA']],
+  };
   const GS = 0.2; // one global-skill point in rating units
   function talentBonus(talent, plan, line, role = 'starter') {
     const t = norm(talent || '');
@@ -2260,7 +2308,20 @@
 
   /* ---------- Recruitment: scan the whole market, price it, pick best / budget / steal per slot ---------- */
   // Same parameter set the game's own search form sends (procurar.asp?action=proc_jog, GET-able).
-  const SEARCH_BASE = { nome: '', pos: '0', lado: '-1', idd_op: '<', idd: 'Any', temp_op: '<', temp: 'Any', expe_op: '>=', expe: 'Any', con_op: '<', con: 'Any', pro_op: '>', pro: 'Any', vel_op: '>', vel: 'Any', forma_op: '>', forma: 'Any', cab_op: '>', cab: 'Any', ord_op: '<=', ord: 'Any', cul_op: '>', cul: 'Any', pre_op: '<=', pre: 'Any', forca_op: '>', forca: 'Any', lesionado: 'No', prog_op: '>', prog: 'Any', tack_op: '>', tack: 'Any', internacional: 'Any', passe_op: '>', passe: 'Any', pais: '-1', rem_op: '>', rem: 'Any', tec_op: '>', tec: 'Any', jmaos_op: '>', jmaos: 'Any', saidas_op: '>', saidas: 'Any', reflexos_op: '>', reflexos: 'Any', agilidade_op: '>', agilidade: 'Any', qual_op: '>', qual: 'Any', talento: '', nacional: '-1', B1: 'Pesquisar', field: '17', pid: '1', sort: '0', pv: '1' };
+  // Every field the game's own search form sends, with the neutral value (the script overrides a few per query).
+  const SEARCH_BASE = {
+    nome: '', pos: '0', lado: '-1', idd_op: '<', idd: 'Any', temp_op: '<', temp: 'Any',
+    expe_op: '>=', expe: 'Any', con_op: '<', con: 'Any', pro_op: '>', pro: 'Any',
+    vel_op: '>', vel: 'Any', forma_op: '>', forma: 'Any', cab_op: '>', cab: 'Any',
+    ord_op: '<=', ord: 'Any', cul_op: '>', cul: 'Any', pre_op: '<=', pre: 'Any',
+    forca_op: '>', forca: 'Any', lesionado: 'No', prog_op: '>', prog: 'Any',
+    tack_op: '>', tack: 'Any', internacional: 'Any', passe_op: '>', passe: 'Any',
+    pais: '-1', rem_op: '>', rem: 'Any', tec_op: '>', tec: 'Any',
+    jmaos_op: '>', jmaos: 'Any', saidas_op: '>', saidas: 'Any',
+    reflexos_op: '>', reflexos: 'Any', agilidade_op: '>', agilidade: 'Any',
+    qual_op: '>', qual: 'Any', talento: '', nacional: '-1', B1: 'Pesquisar',
+    field: '17', pid: '1', sort: '0', pv: '1',
+  };
   const searchUrl = o => '/procurar.asp?action=proc_jog&' + new URLSearchParams({ ...SEARCH_BASE, ...o }).toString();
   const AUCTION_RATIO = 0.5; // sale fee / player Value, from completed transfers (ttransfer.asp)
   // Fees spread widely around that (median 0.46, 90th percentile ~2×): log-normal with this log-sd.
@@ -2467,7 +2528,7 @@
     const squad = (db.squad?.players || []).filter(p => p.tier !== 3);
     const row = p => slots.map(sl => slotScore(p, sl)); // condition included, like the XI he'd cover
     const G = squad.map(row);
-    const best = rows => { if (rows.length < slots.length) return -Infinity; const asg = hungarian(slots.map((sl, i) => rows.map(R => 40 - w[i] * R[i]))); return sum(slots.map((sl, i) => w[i] * rows[asg[i]][i])); };
+    const best = rows => (rows.length < slots.length ? -Infinity : assignSlots(slots, rows, w).val);
     const outs = plan.best.xi.map(x => squad.findIndex(p => p.id === x.p.id)).filter(i => i >= 0);
     const base = outs.map(o => best(G.filter((_, j) => j !== o)));
     return cands.map(c => {
@@ -3281,6 +3342,7 @@
 
   // Every match report in the division (plus their cups/friendlies), at most once a day.
   async function crawlDivision(progress = () => {}) {
+    const startedAt = now();
     const { doc } = await fetchDoc('/classificacao.asp');
     parseStandingsPage(doc);
     // playoffs (2nd vs the 7th/8th above) only run in countries with more than 3 divisions: the page lists
@@ -3316,7 +3378,8 @@
       await sleep(120);
     }
     pruneReports();
-    db.divisionCrawledAt = now();
+    // only a crawl that did not run into the login page counts as done — otherwise the next pass retries
+    if (!db.sessionLostAt || db.sessionLostAt < startedAt) db.divisionCrawledAt = now();
     save();
     return todo.length;
   }
@@ -3326,6 +3389,7 @@
    * 5-2-3 in ~100, defence ~11 stars, tactics in two families, Easy tackling). Stored like division reports. */
   const ELITE_LEAGUES = ['ZA', 'PL', 'GR', 'PT', 'ES', 'IT', 'BR', 'HU'];
   async function crawlElite(progress = () => {}) {
+    const startedAt = now();
     const ids = [];
     for (const sg of ELITE_LEAGUES) {
       progress(`Top leagues: ${sg}…`);
@@ -3347,7 +3411,7 @@
       try { await grab('/relatorio.asp?jogo_id=' + id); if (db.reports[id]) db.reports[id].elite = true; } catch { /* skip */ }
       await sleep(120);
     }
-    db.eliteAt = now();
+    if (!db.sessionLostAt || db.sessionLostAt < startedAt) db.eliteAt = now();
     pruneReports();
     save();
     return n;
@@ -3361,11 +3425,9 @@
   }
 
   // Refit the match model on every report with full zone ratings (same likelihood as model/fit.js).
-  const fullZones = s => s?.zones && ['def', 'mid', 'att'].every(k => LANES.every(l => isFinite(s.zones[k]?.[l]))) && isFinite(s.zones.gk);
-  const fullGames = () => Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
   const logPois = (l, k) => { let f = 0; for (let i = 2; i <= k; i++) f += Math.log(i); return -l + k * Math.log(l) - f; };
   function calibrateModel() {
-    const games = Object.values(db.reports).filter(r => r.score && r.sides?.length === 2 && r.sides.every(fullZones));
+    const games = fullGames();
     if (games.length < MIN_CAL_GAMES) return null;
     const ll = P => games.reduce((s, r) => s + logPois(goalRate(r.sides[0].zones, r.sides[1].zones, r.sides[0].passing, P), r.score[0]) + logPois(goalRate(r.sides[1].zones, r.sides[0].zones, r.sides[1].passing, P), r.score[1]), 0);
     const grid = [];
@@ -3799,7 +3861,6 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
 
   const chip = (t, k = '') => `<span class="chip ${k}">${esc(t)}</span>`;
   const surname = n => { const t = clean(n).split(' '); return t.length > 1 ? t[t.length - 1] : n; };
-  const isLive = re => re.test(location.pathname);
   const sec = (k, title, inner, { open = true, right = '' } = {}) => `<details class="sec" data-k="${k}" ${open ? 'open' : ''}><summary>${title}${right ? `<span class="r">${right}</span>` : ''}</summary><div>${inner}</div></details>`;
   const list = items => `<ul class="list">${items.map(t => `<li><span class="dot ${t.lvl || 'info'}"></span><span>${t.html ?? esc(t.t)}</span></li>`).join('')}</ul>`;
   function wdlBar(r, label = 'W / D / L') {
@@ -3853,6 +3914,33 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
       ${row(db.contractsCheckedAt ? (c.some(x => x.wontRenew) ? false : true) : null, 'Contracts', db.contractsCheckedAt ? (c.length ? `${c.length} expiring` : 'none expiring') : db.prefs.autoRenew ? 'pending' : 'auto off')}
     </div>`;
   }
+  // Advanced tactics: each one with the rule margin it was judged on, plus what the commentary has confirmed.
+  function atsBlock(a, at) {
+    if (!a) return '<div class="sm mut">All off until the opponent is scouted — a lost tactic costs rating.</div>';
+    const c = x => `${f1(x.a)} vs ${f1(x.b)}`;
+    const row = (k, v, why, on) => `<div><div class="b">${k}</div><div class="why">${why}</div></div><div>${chip(v, on ? 'g' : '')}</div>`;
+    const R = db.model?.atRecord;
+    const NAME = { pressing: 'pressing', offside: 'offside trap', counter: 'counter attack', highBalls: 'high balls', oneOnOne: 'one-on-ones', keeping: 'keeping style', marking: 'marking', longShots: 'long shots', firstTime: 'first-time shots' };
+    const line = who => AT_KEYS.filter(k => R?.[who]?.[k]?.used).map(k => `${NAME[k]} ${R[who][k].ok}/${R[who][k].used}${who === 'us' && atDistrust(k) > 1 ? ' (rarely works for us — needs 2× margin)' : ''}`).join(' · ');
+    return `<div class="at">
+      ${row('Pressing', a.pressing, `speed ${c(at.pressHigh[0])} · passing ${c(at.pressHigh[1])} · tackling ${c(at.pressLow[1])}`, a.pressing !== 'Normal')}
+      ${row('Offside trap', a.offside ? 'Yes' : 'No', `D positioning ${c(at.offside[0])} · speed ${c(at.offside[1])}`, a.offside)}
+      ${row('Counter attack', a.counter ? 'Yes' : 'No', `speed ${c(at.counter.speed)} · passing ${c(at.counter.pass)}`, a.counter)}
+      ${row('High balls', a.highBalls ? 'Yes' : 'No', `heading ${c(at.highBalls[0])} · strength ${c(at.highBalls[1])}`, a.highBalls)}
+      ${row('One-on-ones', a.oneOnOne ? 'Yes' : 'No', `tech+str ${c(at.oneOnOne[0])}`, a.oneOnOne)}
+      ${row('Keeping style', a.keeping, `stand in ${c(at.standIn[0])} · rush out ${c(at.rushOut[0])}`, a.keeping !== 'Not Defined')}
+      ${row('Marking', a.marking, `zonal ${c(at.zonal[0])} · man ${c(at.manMark[0])}`, a.marking !== 'Not Defined')}
+      ${row('Long shots', a.longShots ? 'Yes' : 'No', c(at.longShots[0]), a.longShots)}
+      ${row('First-time shots', a.firstTime ? 'Yes' : 'No', `needs 3 forwards · ${c(at.firstTime[0])}`, a.firstTime)}
+    </div><div class="xs mut" style="margin-top:6px">On only when won by &gt;15% — opponent skills are estimated, and a lost tactic costs rating.</div>
+    ${R ? `<div class="xs mut" style="margin-top:4px">Confirmed by the commentary / times used — us: ${line('us') || 'no data yet'}. Division: ${line('all') || '—'}.</div>` : ''}`;
+  }
+  // Normal / MOTS / Play it Cool, the tip, and the season's MOTS counter (the game does not show it in reports).
+  function attitudeBlock(A, plan) {
+    return `<table><tr><th></th><th class="n">W</th><th class="n">D</th><th class="n">L</th></tr>${[['Normal', 'Normal'], ['MOTS', 'Match of the Season'], ['PIC', 'Play it Cool']].map(([k, l]) => `<tr><td>${l}</td><td class="n">${pct(A[k].w)}</td><td class="n">${pct(A[k].d)}</td><td class="n">${pct(A[k].l)}</td></tr>`).join('')}</table>
+      <div class="xs mut" style="margin-top:6px">${esc(attitudeTip(plan))}</div>
+      <div class="row sp" style="margin-top:6px"><span class="xs mut">MOTS used this season${plan.mots?.seen ? ` (${plan.mots.seen} seen in our reports)` : ''} — set it if you used one yourself</span><span class="seg">${[0, 1, 2].map(n => `<button data-motsused="${n}" class="${plan.mots?.used === n ? 'on' : ''}">${n}</button>`).join('')}</span></div>`;
+  }
   function viewMatch() {
     const nx = db.next;
     if (!nx) return `<div class="empty">No match data yet.<div style="margin-top:8px"><button class="btn p" data-act="pilot">Fetch everything</button></div></div>`;
@@ -3893,24 +3981,11 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
         { right: o.source === 'match-engine' ? chip('engine data', 'g') : chip('estimated', 'w'), open: false });
     }
     const a = best.ats, at = best.at;
-    const c = x => `${f1(x.a)} vs ${f1(x.b)}`;
-    const atr = (k, v, why, on) => `<div><div class="b">${k}</div><div class="why">${why}</div></div><div>${chip(v, on ? 'g' : '')}</div>`;
-    h += sec('ats', 'Advanced tactics', a ? `<div class="at">
-        ${atr('Pressing', a.pressing, `speed ${c(at.pressHigh[0])} · passing ${c(at.pressHigh[1])} · tackling ${c(at.pressLow[1])}`, a.pressing !== 'Normal')}
-        ${atr('Offside trap', a.offside ? 'Yes' : 'No', `D positioning ${c(at.offside[0])} · speed ${c(at.offside[1])}`, a.offside)}
-        ${atr('Counter attack', a.counter ? 'Yes' : 'No', `speed ${c(at.counter.speed)} · passing ${c(at.counter.pass)}`, a.counter)}
-        ${atr('High balls', a.highBalls ? 'Yes' : 'No', `heading ${c(at.highBalls[0])} · strength ${c(at.highBalls[1])}`, a.highBalls)}
-        ${atr('One-on-ones', a.oneOnOne ? 'Yes' : 'No', `tech+str ${c(at.oneOnOne[0])}`, a.oneOnOne)}
-        ${atr('Keeping style', a.keeping, `stand in ${c(at.standIn[0])} · rush out ${c(at.rushOut[0])}`, a.keeping !== 'Not Defined')}
-        ${atr('Marking', a.marking, `zonal ${c(at.zonal[0])} · man ${c(at.manMark[0])}`, a.marking !== 'Not Defined')}
-        ${atr('Long shots', a.longShots ? 'Yes' : 'No', c(at.longShots[0]), a.longShots)}
-        ${atr('First-time shots', a.firstTime ? 'Yes' : 'No', `needs 3 forwards · ${c(at.firstTime[0])}`, a.firstTime)}
-      </div><div class="xs mut" style="margin-top:6px">On only when won by &gt;15% — opponent skills are estimated, and a lost tactic costs rating.</div>${(() => { const R = db.model?.atRecord; if (!R) return ''; const NAME = { pressing: 'pressing', offside: 'offside trap', counter: 'counter attack', highBalls: 'high balls', oneOnOne: 'one-on-ones', keeping: 'keeping style', marking: 'marking', longShots: 'long shots', firstTime: 'first-time shots' }; const line = who => AT_KEYS.filter(k => R[who][k]?.used).map(k => `${NAME[k]} ${R[who][k].ok}/${R[who][k].used}${who === 'us' && atDistrust(k) > 1 ? ' (rarely works for us — needs 2× margin)' : ''}`).join(' · '); return `<div class="xs mut" style="margin-top:4px">Confirmed by the commentary / times used — us: ${line('us') || 'no data yet'}. Division: ${line('all') || '—'}.</div>`; })()}` : '<div class="sm mut">All off until the opponent is scouted — a lost tactic costs rating.</div>',
-      { right: a ? `${a.won} on` : 'off', open: false });
+    h += sec('ats', 'Advanced tactics', atsBlock(a, at), { right: a ? `${a.won} on` : 'off', open: false });
     const ev = prep().events;
     h += sec('events', 'Match events', ev?.list?.length ? list(ev.list.map(t => ({ t, lvl: 'good' }))) : `<div class="sm mut">${db.prefs.autoEvents ? 'Set automatically when the match is prepared.' : 'Auto events are off.'}</div>`, { right: ev ? `${ev.n} active` : '', open: false });
     const A = Object.fromEntries(Object.entries(plan.attitudes).map(([k, v]) => [k, shown(v)]));
-    h += sec('att', 'Attitude', `<table><tr><th></th><th class="n">W</th><th class="n">D</th><th class="n">L</th></tr>${[['Normal', 'Normal'], ['MOTS', 'Match of the Season'], ['PIC', 'Play it Cool']].map(([k, l]) => `<tr><td>${l}</td><td class="n">${pct(A[k].w)}</td><td class="n">${pct(A[k].d)}</td><td class="n">${pct(A[k].l)}</td></tr>`).join('')}</table><div class="xs mut" style="margin-top:6px">${esc(attitudeTip(plan))}</div><div class="row sp" style="margin-top:6px"><span class="xs mut">MOTS used this season${plan.mots?.seen ? ` (${plan.mots.seen} seen in our reports)` : ''} — set it if you used one yourself</span><span class="seg">${[0, 1, 2].map(n => `<button data-motsused="${n}" class="${plan.mots?.used === n ? 'on' : ''}">${n}</button>`).join('')}</span></div>`, { open: !!plan.mots?.use, right: plan.mots ? `MOTS ${plan.mots.used}/${MOTS_PER_SEASON}` : '' });
+    h += sec('att', 'Attitude', attitudeBlock(A, plan), { open: !!plan.mots?.use, right: plan.mots ? `MOTS ${plan.mots.used}/${MOTS_PER_SEASON}` : '' });
     h += sec('alts', 'Alternatives', `<table><tr><th>Shape</th><th>Style</th><th class="n">W</th><th class="n">xG</th></tr>${plan.alts.map(x => `<tr><td><b>${formLabel(x.f)}</b> <span class="xs mut">${esc(formDetail(x.f))}</span></td><td class="xs">${x.style}/${x.passing}</td><td class="n">${pct(shown(x.r).w)}</td><td class="n">${f1(x.r.xgFor)}–${f1(x.r.xgAg)}</td></tr>`).join('')}</table>`, { right: `${plan.total} tested`, open: false });
     if (plan.current?.issues?.length) h += sec('issues', 'Saved lineup issues', list(plan.current.issues.map(t => ({ t, lvl: 'warn' }))), { open: false });
     return h;
@@ -3927,7 +4002,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     const mine = slots.map((s, i) => ({ s, v: slotScore(p, s), holder: b.xi[i] })).filter(x => x.s.line === (p.line || 'M')).sort((a, b2) => b2.v - a.v)[0];
     if (!mine) return { noSlot: true };
     const rows = plan.pool.map(q => slots.map(s => slotScore(q, s)));
-    const solve = M => { if (M.length < slots.length) return -Infinity; const asg = hungarian(slots.map((s, i) => M.map(R => 40 - R[i]))); return sum(slots.map((s, i) => M[asg[i]][i])); };
+    const solve = M => (M.length < slots.length ? -Infinity : assignSlots(slots, M).val);
     const gain = solve([...rows, slots.map(s => slotScore(p, s))]) - solve(rows);
     const why = [];
     if (isFinite(p.aq) && isFinite(p.q) && p.q > 0) why.push(`affected quality ${p.aq} (quality ${p.q})${isFinite(p.happiness) && p.happiness < 90 ? ` · happiness ${p.happiness}%` : ''}`);
@@ -3948,6 +4023,28 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
       .filter(Boolean);
     return out.length ? `<div class="xs mut" style="margin-top:6px">Just outside: ${esc(out.join(' · '))}</div>` : '';
   }
+  /* One Squad-tab row: name + grades, position, age, fitness, rating, projection at 26, contract years,
+   * and either the planned slot or what keeps him out of it. */
+  function squadRow(p, { ex, inXI, plan, pool }) {
+    const f = p.t?.fit;
+    const g = !inXI.has(p.name) && pool.some(q => q.name === p.name) ? benchGap(p, plan) : null;
+    const why = g && !g.noSlot
+      ? `${g.gain >= 0 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)} XI points today${g.holder ? ' (in slot for ' + g.holder + ')' : ''}${g.why.length ? ' — ' + g.why.join(' · ') : ' — just below the starter'}`
+      : 'The planned shape has no slot in his line';
+    const sub = [p.t?.quality, isFinite(p.aq) && `aq ${p.aq}`, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form, isFinite(p.happiness) && p.happiness < 90 && `happy ${p.happiness}%`].filter(Boolean).map(esc).join(' · ');
+    const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan);
+    const d26 = v.at26 - v.now;
+    return `<tr class="${ex.has(p.name) ? 'off' : ''}">
+      <td>${esc(p.name)}<div class="xs mut">${sub}</div></td>
+      <td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td>
+      <td class="n">${p.age ?? ''}</td>
+      <td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td>
+      <td class="n">${f1(roleSkill(p, p.line || 'M'))}</td>
+      <td class="n">${f1(v.at26)}${d26 > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d26)}</div>` : ''}</td>
+      <td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td>
+      <td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : g ? `<span class="xs mut" title="${esc(why)}">${esc(g.noSlot ? 'no slot' : `${g.slot} ${g.gain >= -0.049 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)}`)}</span>` : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td>
+    </tr>`;
+  }
   function viewSquad() {
     if (!db.squad) return `<div class="empty">No squad yet.<div style="margin-top:8px"><button class="btn p" data-act="pilot">Fetch everything</button></div></div>`;
     const plan = computePlan();
@@ -3957,11 +4054,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     const con = new Map((db.contracts?.rows || []).map(c => [c.id, c]));
     const all = (db.squad.players || []).map(p => ({ ...p, ...(pool.find(q => q.name === p.name) || {}), t: matchPlayer(p.name, db.training?.rows || [], p.id), c: con.get(p.id) }));
     all.sort((a, b) => (LINE_ORDER[a.line] ?? 9) - (LINE_ORDER[b.line] ?? 9) || roleSkill(b, b.line || 'M') - roleSkill(a, a.line || 'M'));
-    let h = sec('squad', 'Squad', `<table><tr><th>Player</th><th>Pos</th><th class="n">Age</th><th class="n">Fit</th><th class="n">Rtg</th><th class="n" title="Projected rating at 26">@26</th><th class="n">Yrs</th><th></th></tr>${all.map(p => {
-      const f = p.t?.fit;
-      const g = !inXI.has(p.name) && pool.some(q => q.name === p.name) ? benchGap(p, plan) : null;
-      return `<tr class="${ex.has(p.name) ? 'off' : ''}"><td>${esc(p.name)}<div class="xs mut">${[p.t?.quality, isFinite(p.aq) && `aq ${p.aq}`, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form, isFinite(p.happiness) && p.happiness < 90 && `happy ${p.happiness}%`].filter(Boolean).map(esc).join(' · ')}</div></td><td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td><td class="n">${p.age ?? ''}</td><td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td><td class="n">${f1(roleSkill(p, p.line || 'M'))}</td><td class="n">${(() => { const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan); const d = v.at26 - v.now; return `${f1(v.at26)}${d > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d)}</div>` : ''}`; })()}</td><td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td><td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : g ? `<span class="xs mut" title="${esc(g.noSlot ? 'The planned shape has no slot in his line' : `${g.gain >= 0 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)} XI points today${g.holder ? ' (in slot for ' + g.holder + ')' : ''}${g.why.length ? ' — ' + g.why.join(' · ') : ' — just below the starter'}`)}">${esc(g.noSlot ? 'no slot' : `${g.slot} ${g.gain >= -0.049 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)}`)}</span>` : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td></tr>`;
-    }).join('')}</table><div class="xs mut" style="margin-top:6px">“out” leaves a player out of the next match only (he’s back automatically after it). Rtg = weighted position skills (0–20). A non-starter’s mark is his best slot in the plan and what playing him would change the XI by today — condition, fitness and side already counted; hover for the reason.</div>`, { right: `${pool.length} available` });
+    let h = sec('squad', 'Squad', `<table><tr><th>Player</th><th>Pos</th><th class="n">Age</th><th class="n">Fit</th><th class="n">Rtg</th><th class="n" title="Projected rating at 26">@26</th><th class="n">Yrs</th><th></th></tr>${all.map(p => squadRow(p, { ex, inXI, plan, pool })).join('')}</table><div class="xs mut" style="margin-top:6px">“out” leaves a player out of the next match only (he’s back automatically after it). Rtg = weighted position skills (0–20). A non-starter’s mark is his best slot in the plan and what playing him would change the XI by today — condition, fitness and side already counted; hover for the reason.</div>`, { right: `${pool.length} available` });
     const Y = youthMoves(plan);
     const yt = [
       ...Y.back.map(({ p, ok, why }) => ({ lvl: ok ? 'warn' : 'info', t: ok ? `${p.name} (${p.age}) isn't in the XI — back to the youth team for full training every league round${db.prefs.autoYouth ? ' (autopilot does it)' : ''}. He can be promoted again any time.` : `${p.name} (${p.age}) could go back to the youth team for full training, but stays: ${why}.` })),
@@ -3971,8 +4064,10 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
       // 5%/day otherwise. 90%+ of the season's minutes or a wage 25% above his ask offsets the rest.
       ...(db.squad.players || []).filter(p => p.unhappy || (isFinite(db.details[p.id]?.happiness) && db.details[p.id].happiness < 90)).map(p => {
         const h = db.details[p.id]?.happiness, c = (db.contracts?.rows || []).find(x => x.id === p.id), starts = inXI.has(p.name);
+        const aqGap = isFinite(p.aq) && isFinite(p.q) && p.q > 0 ? Math.round((1 - p.aq / p.q) * 100) : null;
+        const cost = aqGap != null && aqGap > 0 ? `plays at ${p.aq} affected quality (${aqGap}% below his ${p.q})` : `plays slightly worse (~${Math.round(Math.min(6, 33 * (1 - (h ?? 70) / 100)))}%)`;
         const fix = [starts ? 'he is in the planned XI, so minutes will lift it' : 'give him starts (he needs over half the minutes if he is above the team average)', 'keep him in his own position and side', c?.wage && 'or renew him at 25%+ above his asked wage'].filter(Boolean).join('; ');
-        return { lvl: 'warn', t: `${p.name} is unhappy${isFinite(h) ? ` (${h}%)` : ''}: plays slightly worse (~${Math.round(Math.min(6, 33 * (1 - (h ?? 70) / 100)))}%) and will refuse a new contract. Fix: ${fix}. Recovers 5% a day once nothing is wrong.` };
+        return { lvl: 'warn', t: `${p.name} is unhappy${isFinite(h) ? ` (${h}%)` : ''}: ${cost} and will refuse a new contract. Fix: ${fix}. Recovers 5% a day once nothing is wrong.` };
       }),
       ...(db.squad.players || []).filter(p => p.injuredDays || p.suspended).map(p => ({ lvl: 'info', t: `${p.name}: ${p.status} — left out until available.` })),
       ...(Y.youth.length ? [{ lvl: 'info', t: `Youth team: ${Y.youth.map(p => `${surname(p.name)} (${p.age})`).join(', ')} — training at full league strength; they can't play until promoted (automatic at 19).` }] : []),
@@ -4052,6 +4147,62 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
 
   /* ---------- Scout ---------- */
   let pageEval = null;
+  // One transfer-row per list (Best buys/value/depth/prospects/market). `h` carries the local formatters
+  // (money, sg, tag, vchip) so every list prints the same numbers the same way.
+  function recruitRow(e, { money, sg, tag }) {
+    return `<tr title="${esc(`vs ${e.vs.name}: now ${f1(e.ov.now)}, at 26 ${f1(e.ov.at26)}`)}">
+      <td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a>
+        <div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · ${esc(e.c.quality || '?')}/${esc(e.c.potential || '?')}${e.c.talent ? ' · ' + esc(e.c.talent) : ''}${e.c.deadline ? ' · ends ' + esc(e.c.deadline.slice(0, 8)) : ''}</div>
+        ${tag(e) ? `<div style="margin-top:2px">${tag(e)}</div>` : ''}</td>
+      <td>${chip(e.slot.code)}<div class="xs mut">${esc(surname((e.dropped || e.vs).name))} out</div></td>
+      <td class="n"><b style="color:var(--good)">${sg(e.dNow)}</b><div class="xs mut">${isFinite(e.plainNow) ? `rating ${sg(e.plainNow)} · ` : ''}${isFinite(e.perSeason) ? `${sg(e.perSeason)}/season · ` : ''}${f1(e.v.now)} vs ${f1(e.ov.now)}</div></td>
+      <td class="n" title="Expected winning bid: the ask (an auction floor) or about half his Value — what completed transfers typically went for. Free agents: 12-week signing fee.">≈${money(e.expPrice)}
+        <div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td>
+    </tr>`;
+  }
+  function depthRow(e, { money, sg }) {
+    return `<tr><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a>
+        <div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · Q${Math.round(qualityOf(e.c.sk, e.c.line))} · pot ${esc(e.c.potential || '?')}</div></td>
+      <td class="n"><b style="color:var(--good)">${sg(e.depth)}</b><div class="xs mut">up to ${sg(e.coverMax)}</div></td>
+      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td></tr>`;
+  }
+  function prospectRow(e, { money, sg }) {
+    const ageTo24 = Math.max(0, 24 - e.c.age);
+    const at24 = roleSkill({ sk: projectSkills(e.c, e.c.line, ageTo24)[ageTo24].sk }, e.c.line);
+    return `<tr><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a>
+        <div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · pot ${esc(e.c.potential || '?')}${e.c.potNext ? ' → ' + esc(e.c.potNext) : ''}${e.c.talent ? ' · ' + esc(e.c.talent) : ''}</div>
+        <div class="xs mut">rating now ${f1(roleSkill(e.c, e.c.line))} → @24 ${f1(at24)}</div></td>
+      <td>${chip((e.slot || e.vs?.slot || { code: e.c.line }).code || e.c.line)}</td>
+      <td class="n"><b style="color:var(--good)">${sg(e.future)}</b><div class="xs mut">today ${sg(e.gains[0])} · peak rating ${sg(e.plainPeak)}</div></td>
+      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}</div></td></tr>`;
+  }
+  function marketRow(r, { sg, vchip }) {
+    return `<tr title="${esc(`vs ${r.vs.name}: now ${f1(r.ov.now)}, at 26 ${f1(r.ov.at26)}`)}">
+      <td><a href="/ver_jogador.asp?jog_id=${esc(r.c.id)}" style="color:inherit;font-weight:600">${esc(r.c.name)}</a>
+        <div class="xs mut">${r.c.age} · ${esc(r.c.line || '')}${esc(r.c.sides || '')} · ${esc(r.c.quality || '?')}/${esc(r.c.potential || '?')}${r.c.talent ? ' · ' + esc(r.c.talent) : ''}</div>
+        <div style="margin-top:2px">${vchip(r)}${!r.afford ? chip('over budget', 'x') : ''}${!r.wageOk ? chip('wage roof', 'x') : ''}</div></td>
+      <td>${chip(r.slot.code)}<div class="xs mut">${esc(surname(r.vs.name))}</div></td>
+      <td class="n">${f1(r.v.now)}<div class="xs" style="color:${r.dNow >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.dNow)}</div></td>
+      <td class="n">${f1(r.v.at26)}<div class="xs" style="color:${r.d26 >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.d26)}</div></td>
+      <td class="n"><b style="color:${r.d5 >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.d5)}</b></td>
+      <td class="n">${r.c.price ? fmt$(r.c.price) : '<span class="mut">no ask</span>'}<div class="xs mut">${r.c.wage ? fmt$(r.c.wage) + '/wk' : ''}</div></td></tr>`;
+  }
+  function slotRow(s, { sg, money }) {
+    const cell = e => `<td class="xs">${e ? `<a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(surname(e.c.name))}</a> <span style="color:var(--good)">${sg(e.dNow)}</span><div class="mut">${f1(e.v.now)} vs ${f1(e.ov.now)} · ${e.c.age}y · ≈${money(e.expPrice)}</div>` : '<span class="mut">—</span>'}</td>`;
+    return `<tr><td>${chip(s.slot.code)}<div class="xs mut" title="How much this slot decides matches (1 = average)">×${s.imp.toFixed(1)}</div></td>
+      <td class="xs">${esc(surname(s.starter.name))}<div class="mut">${f1(s.ov.now)} → ${f1(s.ov.at26)}</div></td>
+      ${[s.best, s.value].map(cell).join('')}</tr>`;
+  }
+  function planRow(r, { money }) {
+    const route = x => `<div><a href="/ver_jogador.asp?jog_id=${esc(x.e.c.id)}" style="color:inherit;font-weight:600">${esc(surname(x.e.c.name))}</a> ${x.e.c.age}y · ${Math.round(x.qNow)} → ${Math.round(x.q28)} · ≈${money(x.e.expPrice)}${x.closest ? ' <span class="mut">(best step up)</span>' : ''}</div>`;
+    const how = r.ok ? '<span style="color:var(--good)">on track</span>'
+      : r.routes.length ? r.routes.map(route).join('')
+        : '<span class="mut">nobody on the market within this budget</span>';
+    return `<tr><td>${chip(r.slot.code)}</td>
+      <td class="xs">${esc(surname(r.p.name))}<div class="mut">${r.p.age}y</div></td>
+      <td class="n">${Math.round(r.qNow)} → <b style="color:${r.ok ? 'var(--good)' : 'var(--warn)'}">${Math.round(r.q28)}</b><div class="xs mut">${esc(qGrade(r.q28))}</div></td>
+      <td class="xs">${how}</td></tr>`;
+  }
   function viewScout() {
     const plan = computePlan();
     if (plan.error) return `<div class="empty">${esc(plan.error)}</div>`;
@@ -4063,7 +4214,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
       const sg = v => `${v >= 0 ? '+' : ''}${f1(v)}`;
       const money = v => (v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : `$${Math.round(v / 1e3)}k`);
       const tag = e => [e.c.free ? chip('free agent', 'g') : '', e.c.age >= 30 ? chip('short-term', 'w') : '', e.cheap && e.cheap >= 1.4 ? chip('game undervalues him', 'g') : '', !e.c.free && !e.value ? chip('value unknown', 'w') : ''].join('');
-      const row = e => `<tr title="${esc(`vs ${e.vs.name}: now ${f1(e.ov.now)}, at 26 ${f1(e.ov.at26)}`)}"><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a><div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · ${esc(e.c.quality || '?')}/${esc(e.c.potential || '?')}${e.c.talent ? ' · ' + esc(e.c.talent) : ''}${e.c.deadline ? ' · ends ' + esc(e.c.deadline.slice(0, 8)) : ''}</div>${tag(e) ? `<div style="margin-top:2px">${tag(e)}</div>` : ''}</td><td>${chip(e.slot.code)}<div class="xs mut">${esc(surname((e.dropped || e.vs).name))} out</div></td><td class="n"><b style="color:var(--good)">${sg(e.dNow)}</b><div class="xs mut">${isFinite(e.plainNow) ? `rating ${sg(e.plainNow)} · ` : ''}${isFinite(e.perSeason) ? `${sg(e.perSeason)}/season · ` : ''}${f1(e.v.now)} vs ${f1(e.ov.now)}</div></td><td class="n" title="Expected winning bid: the ask (an auction floor) or about half his Value — what completed transfers typically went for. Free agents: 12-week signing fee.">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td></tr>`;
+      const row = e => recruitRow(e, { money, sg, tag });
       const tbl = arr => (arr.length ? `<table><tr><th>Player</th><th>As</th><th class="n" title="How much better the best XI gets with him: today, and on average per season over the next five (our players grow too)">XI gain</th><th class="n">Expect</th></tr>${arr.map(row).join('')}</table>` : '<div class="sm mut">Nothing that improves your XI at this price yet.</div>');
       h += sec('recruit', 'Recruitment', `<div class="row sp wr"><span class="sm">Funds <b>${money(B.caps.funds)}</b> · up to <b>${money(B.caps.max)}</b> per player</span><span class="seg">${[0.2, 0.35, 0.5].map(p => `<button data-buypct="${p}" class="${Math.abs(B.caps.pct - p) < 0.01 ? 'on' : ''}">${Math.round(p * 100)}%</button>`).join('')}</span></div>
         <div class="row" style="margin-top:6px"><button class="btn p" data-act="scan" ${busy ? 'disabled' : ''}>${B.scannedAt ? 'Rescan market' : 'Scan market'}</button><span class="xs mut">${B.n} live listings${B.scannedAt ? ' · ' + ago(B.scannedAt) : ''}</span></div>
@@ -4076,21 +4227,21 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
         const T = formationTable(computePlan()), cur = db.prefs.system || 'auto';
         h += sec('rsys', `Team system · ${esc(B.system || '')}`, `<div class="xs mut" style="margin-bottom:6px">Expected points per league game with our squad, every formation, against each opponent as their reports show them (${T.games} fixtures). Recruitment, squad plan and depth use the system's positions; matches play it unless another shape is clearly better that day.</div><table><tr><th>Shape</th><th>Style</th><th class="n">Pts/game</th><th class="n">xG</th><th></th></tr>${T.rows.slice(0, 8).map(r => { const k = shapeKey(r.f); return `<tr><td><b>${esc(k)}</b> <span class="xs mut">${esc(formDetail(r.f))}</span></td><td class="xs">${r.style}/${r.passing}</td><td class="n">${r.pts.toFixed(2)}</td><td class="n">${f1(r.gf)}–${f1(r.ga)}</td><td><button class="btn" data-system="${esc(k)}">${cur === k ? 'system ✓' : 'use'}</button></td></tr>`; }).join('')}</table><div class="row sp" style="margin-top:6px"><span class="xs mut">${cur === 'auto' ? 'Auto: the best shape over the season.' : 'Fixed by you.'}</span><button class="btn" data-system="auto">${cur === 'auto' ? 'auto ✓' : 'auto'}</button></div>`, { right: cur === 'auto' ? 'auto' : 'fixed', open: true });
       }
-      if (B.depth) h += sec('rdepth', 'Squad depth', B.depth.length ? `<table><tr><th>Player</th><th class="n" title="Average gain to the best XI when one starter is missing, over every starter">Cover gain</th><th class="n">Expect</th></tr>${B.depth.map(e => `<tr><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a><div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · Q${Math.round(qualityOf(e.c.sk, e.c.line))} · pot ${esc(e.c.potential || '?')}</div></td><td class="n"><b style="color:var(--good)">${sg(e.depth)}</b><div class="xs mut">up to ${sg(e.coverMax)}</div></td><td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td></tr>`).join('')}</table><div class="xs mut" style="margin-top:6px">Cover for injuries, suspensions and rest: the best XI re-solved with each starter missing in turn, with and without him; average gain, and the biggest single case. Best gain per $1M of net cost, one per line, within the budget below.</div>` : '<div class="sm mut">Nobody within budget improves the cover.</div>', { right: 'cover', open: true });
+      if (B.depth) h += sec('rdepth', 'Squad depth', B.depth.length ? `<table><tr><th>Player</th><th class="n" title="Average gain to the best XI when one starter is missing, over every starter">Cover gain</th><th class="n">Expect</th></tr>${B.depth.map(e => depthRow(e, { money, sg })).join('')}</table><div class="xs mut" style="margin-top:6px">Cover for injuries, suspensions and rest: the best XI re-solved with each starter missing in turn, with and without him; average gain, and the biggest single case. Best gain per $1M of net cost, one per line, within the budget below.</div>` : '<div class="sm mut">Nobody within budget improves the cover.</div>', { right: 'cover', open: true });
       const budgetSeg = `<span class="seg">${Object.entries(PLAN_BUDGETS).map(([k, l]) => `<button data-planb="${k}" class="${(db.prefs.planBudget || 'cap') === k ? 'on' : ''}">${l}</button>`).join('')}</span>`;
       if (B.squadPlan?.length) {
         const short = B.squadPlan.filter(r => !r.ok).length;
-        h += sec('rplan', `Squad plan · ${qGrade(B.targetQ)} by ${PLAN_AGE}`, `<div class="row sp" style="margin-bottom:6px"><span class="xs mut">Budget per player up to ${money(B.budget)}</span>${budgetSeg}</div><table><tr><th>Slot</th><th>Starter</th><th class="n">Quality now → @${PLAN_AGE}</th><th>Cheapest route to ${B.targetQ}+</th></tr>${B.squadPlan.map(r => `<tr><td>${chip(r.slot.code)}</td><td class="xs">${esc(surname(r.p.name))}<div class="mut">${r.p.age}y</div></td><td class="n">${Math.round(r.qNow)} → <b style="color:${r.ok ? 'var(--good)' : 'var(--warn)'}">${Math.round(r.q28)}</b><div class="xs mut">${esc(qGrade(r.q28))}</div></td><td class="xs">${r.ok ? '<span style="color:var(--good)">on track</span>' : r.routes.length ? r.routes.map(x => `<div><a href="/ver_jogador.asp?jog_id=${esc(x.e.c.id)}" style="color:inherit;font-weight:600">${esc(surname(x.e.c.name))}</a> ${x.e.c.age}y · ${Math.round(x.qNow)} → ${Math.round(x.q28)} · ≈${money(x.e.expPrice)}${x.closest ? ' <span class="mut">(best step up)</span>' : ''}</div>`).join('') : '<span class="mut">nobody on the market within this budget</span>'}</td></tr>`).join('')}</table><div class="xs mut" style="margin-top:6px">Quality is the game's own number (Formidable = 81+), projected from potential, the game's next-season potential, −25%/yr from 21 and primaries-first training; @${PLAN_AGE} = his best season up to that age. ${short} of 11 starters fall short. Routes: natural for the slot, reaching ${B.targetQ}+ by ${PLAN_AGE}, cheapest first (expected winning bid); where nobody does within budget, the biggest affordable step up (+3 or more by ${PLAN_AGE}). Once primaries reach 20, Quality grows only through secondaries — training moves there automatically.</div>`, { right: `${11 - short}/11 on track` });
+        h += sec('rplan', `Squad plan · ${qGrade(B.targetQ)} by ${PLAN_AGE}`, `<div class="row sp" style="margin-bottom:6px"><span class="xs mut">Budget per player up to ${money(B.budget)}</span>${budgetSeg}</div><table><tr><th>Slot</th><th>Starter</th><th class="n">Quality now → @${PLAN_AGE}</th><th>Cheapest route to ${B.targetQ}+</th></tr>${B.squadPlan.map(r => planRow(r, { money })).join('')}</table><div class="xs mut" style="margin-top:6px">Quality is the game's own number (Formidable = 81+), projected from potential, the game's next-season potential, −25%/yr from 21 and primaries-first training; @${PLAN_AGE} = his best season up to that age. ${short} of 11 starters fall short. Routes: natural for the slot, reaching ${B.targetQ}+ by ${PLAN_AGE}, cheapest first (expected winning bid); where nobody does within budget, the biggest affordable step up (+3 or more by ${PLAN_AGE}). Once primaries reach 20, Quality grows only through secondaries — training moves there automatically.</div>`, { right: `${11 - short}/11 on track` });
       }
-      if (B.prospects) h += sec('rprosp', 'Prospects', `<div class="row sp" style="margin-bottom:6px"><span class="xs mut">Up to ${money(B.budget)} each</span>${budgetSeg}</div>` + (B.prospects.length ? `<table><tr><th>Player</th><th>As</th><th class="n" title="How much better the best XI gets with him in 2–5 seasons, on everyone's projections (our players grow too)">XI in 2–5 yrs</th><th class="n">Expect</th></tr>${B.prospects.map(e => `<tr><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a><div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · pot ${esc(e.c.potential || '?')}${e.c.potNext ? ' → ' + esc(e.c.potNext) : ''}${e.c.talent ? ' · ' + esc(e.c.talent) : ''}</div><div class="xs mut">rating now ${f1(roleSkill(e.c, e.c.line))} → @24 ${f1(roleSkill({ sk: projectSkills(e.c, e.c.line, Math.max(0, 24 - e.c.age))[Math.max(0, 24 - e.c.age)].sk }, e.c.line))}</div></td><td>${chip((e.slot || e.vs?.slot || { code: e.c.line }).code || e.c.line)}</td><td class="n"><b style="color:var(--good)">${sg(e.future)}</b><div class="xs mut">today ${sg(e.gains[0])} · peak rating ${sg(e.plainPeak)}</div></td><td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}</div></td></tr>`).join('')}</table><div class="xs mut" style="margin-top:6px">Aged ${PROSPECT_AGE} or under with ${PROSPECT_POT}+ potential: growth from potential (and the game's next-season potential once read), −25%/yr from 21, primaries trained first. They may not start today — this is what they add as they develop. Young players also keep their resale value.</div>` : '<div class="sm mut">No prospect within this budget clearly improves the XI later — widen the budget.</div>'), { right: 'develop', open: false });
+      if (B.prospects) h += sec('rprosp', 'Prospects', `<div class="row sp" style="margin-bottom:6px"><span class="xs mut">Up to ${money(B.budget)} each</span>${budgetSeg}</div>` + (B.prospects.length ? `<table><tr><th>Player</th><th>As</th><th class="n" title="How much better the best XI gets with him in 2–5 seasons, on everyone's projections (our players grow too)">XI in 2–5 yrs</th><th class="n">Expect</th></tr>${B.prospects.map(e => prospectRow(e, { money, sg })).join('')}</table><div class="xs mut" style="margin-top:6px">Aged ${PROSPECT_AGE} or under with ${PROSPECT_POT}+ potential: growth from potential (and the game's next-season potential once read), −25%/yr from 21, primaries trained first. They may not start today — this is what they add as they develop. Young players also keep their resale value.</div>` : '<div class="sm mut">No prospect within this budget clearly improves the XI later — widen the budget.</div>'), { right: 'develop', open: false });
       if (B.stretch.length) h += sec('rstretch', 'Worth saving for', tbl(B.stretch) + '<div class="xs mut" style="margin-top:6px">Bigger long-term upgrades above your cap (under 30).</div>', { right: `> ${money(B.caps.max)}`, open: false });
-      h += sec('rslots', 'By position', `<table><tr><th>Slot</th><th>Starter</th><th>Best</th><th>Value</th></tr>${B.slots.map(s => `<tr><td>${chip(s.slot.code)}<div class="xs mut" title="How much this slot decides matches (1 = average)">×${s.imp.toFixed(1)}</div></td><td class="xs">${esc(surname(s.starter.name))}<div class="mut">${f1(s.ov.now)} → ${f1(s.ov.at26)}</div></td>${[s.best, s.value].map(e => `<td class="xs">${e ? `<a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(surname(e.c.name))}</a> <span style="color:var(--good)">${sg(e.dNow)}</span><div class="mut">${f1(e.v.now)} vs ${f1(e.ov.now)} · ${e.c.age}y · ≈${money(e.expPrice)}</div>` : '<span class="mut">—</span>'}</td>`).join('')}</tr>`).join('')}</table><div class="xs mut" style="margin-top:6px">Ordered by how much each position decides matches in the current model (×1 = average).</div>`, { open: false });
+      h += sec('rslots', 'By position', `<table><tr><th>Slot</th><th>Starter</th><th>Best</th><th>Value</th></tr>${B.slots.map(s => slotRow(s, { sg, money })).join('')}</table><div class="xs mut" style="margin-top:6px">Ordered by how much each position decides matches in the current model (×1 = average).</div>`, { open: false });
     }
     if (db.market?.rows?.length) {
       const ranked = rankCandidates(db.market.rows, plan);
       const vchip = r => (r.verdict === 'buy' ? chip('Buy', 'g') : r.verdict === 'develop' ? chip('Develop', 'w') : chip('Skip'));
       const sg = v => `${v >= 0 ? '+' : ''}${f1(v)}`;
-      h += sec('market', 'This search page', `<table><tr><th>Player</th><th>As</th><th class="n">Now</th><th class="n">@26</th><th class="n">5 seasons</th><th class="n">Price</th></tr>${ranked.map(r => `<tr title="${esc(`vs ${r.vs.name}: now ${f1(r.ov.now)}, at 26 ${f1(r.ov.at26)}`)}"><td><a href="/ver_jogador.asp?jog_id=${esc(r.c.id)}" style="color:inherit;font-weight:600">${esc(r.c.name)}</a><div class="xs mut">${r.c.age} · ${esc(r.c.line || '')}${esc(r.c.sides || '')} · ${esc(r.c.quality || '?')}/${esc(r.c.potential || '?')}${r.c.talent ? ' · ' + esc(r.c.talent) : ''}</div><div style="margin-top:2px">${vchip(r)}${!r.afford ? chip('over budget', 'x') : ''}${!r.wageOk ? chip('wage roof', 'x') : ''}</div></td><td>${chip(r.slot.code)}<div class="xs mut">${esc(surname(r.vs.name))}</div></td><td class="n">${f1(r.v.now)}<div class="xs" style="color:${r.dNow >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.dNow)}</div></td><td class="n">${f1(r.v.at26)}<div class="xs" style="color:${r.d26 >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.d26)}</div></td><td class="n"><b style="color:${r.d5 >= 0 ? 'var(--good)' : 'var(--bad)'}">${sg(r.d5)}</b></td><td class="n">${r.c.price ? fmt$(r.c.price) : '<span class="mut">no ask</span>'}<div class="xs mut">${r.c.wage ? fmt$(r.c.wage) + '/wk' : ''}</div></td></tr>`).join('')}</table>
+      h += sec('market', 'This search page', `<table><tr><th>Player</th><th>As</th><th class="n">Now</th><th class="n">@26</th><th class="n">5 seasons</th><th class="n">Price</th></tr>${ranked.map(r => marketRow(r, { sg, vchip })).join('')}</table>
         <div class="xs mut" style="margin-top:6px">Each player is rated in the slot where he helps most and compared with the starter there. <b>Now</b> = today; <b>@26</b> = projected at 26 (last age before decline); <b>5 seasons</b> = summed gap over the next five seasons, discounted 15%/yr — the main ranking. Growth uses his potential grade, −25%/yr from 21, skill losses from 27.</div>`,
         { right: `${ranked.filter(r => r.verdict === 'buy').length} buy · ${ranked.filter(r => r.verdict === 'develop').length} develop · ${ago(db.market.at)}`, open: false });
     }
@@ -4242,5 +4393,24 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
   setInterval(() => { if (!document.hidden || now() - (db.lastPilotAt || 0) > 3600e3) autoPilot().catch(e => console.warn('[PM Copilot] autopilot', e)); }, 30 * 60e3);
   if (GM_getValue('pmc_open', false)) setOpen(true);
   if (window.__PMC_TEST) window.__PMC_TEST.version = VERSION;
-  if (window.__PMC_TEST) window.__PMC_TEST.api = { db: () => db, ingest, fetchDoc, grab, parseSkillPlayers, computePlan, trainingAdvice, clubAdvice, staffAdvice, scoutOpponent, refreshAll, calibration, snapshot, render, setOpen, planEvents, lectureChoice, autoPilot, applyOrders, autoEvents, autoLecture, autoRenew, autoTraining, trainingDue, formationTable, systemPlan, crawlElite, learnATValue, atFx, atWorkRate, depthGains, qualityOf, qualityBy, xiGains, projectSkills, healthCheck, learnBlend, shown, applyUpcoming, verifyBoard, fetchValues, learnATs, motsSeason, seasonTable, parseStandingsPage, squadPool, withTalents, slotImpact, talentBonus, staffTrainingTarget, prep, rankCandidates, badgeMarketRows, valuePath, learn, calibrateModel, gradeMatches, learnSummary, recordGrowth, recordDecision, scanMarket, runScan, recruitBoard, fairPriceModel, searchUrl, specialityPlan, youthMoves, autoYouth, autoSpeciality, goalRate, motsPlan, learnShapes, learnRating, learnLanes, attackLanes, slotScore, zonesFor, toStars, calibration, ROLE_W };
+  // Test/harness surface (tools/harvest.js and the offline harnesses use these); grouped by area for reading.
+  if (window.__PMC_TEST) window.__PMC_TEST.api = {
+    db: () => db, ingest, fetchDoc, grab, render, setOpen, snapshot, healthCheck, shown, prep,
+    // parsers
+    parseSkillPlayers, parseStandingsPage,
+    // model / plan
+    computePlan, formationTable, systemPlan, squadPool, slotImpact, slotScore, zonesFor, toStars, calibration,
+    goalRate, xiGains, depthGains, projectSkills, valuePath, qualityOf, qualityBy, talentBonus, withTalents,
+    rankCandidates, fairPriceModel, recruitBoard, searchUrl, scanMarket, runScan, fetchValues,
+    // learning
+    learn, learnSummary, calibrateModel, gradeMatches, recordGrowth, learnRating, learnLanes, learnShapes,
+    learnBlend, learnATs, learnATValue, recordDecision, applyUpcoming,
+    // tactics / MOTS / market
+    motsPlan, motsSeason, seasonTable, atFx, atWorkRate, attackLanes, lectureChoice,
+    // actions
+    autoPilot, applyOrders, autoEvents, autoLecture, autoRenew, autoTraining, trainingDue,
+    autoYouth, autoSpeciality, youthMoves, specialityPlan, verifyBoard, crawlElite, refreshAll, scoutOpponent,
+    // advice
+    trainingAdvice, clubAdvice, staffAdvice, staffTrainingTarget, badgeMarketRows, planEvents, ROLE_W,
+  };
 })();

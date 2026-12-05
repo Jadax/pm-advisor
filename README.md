@@ -32,14 +32,14 @@ On any pmanager page it keeps the next match prepared: match orders (saved), mat
 Everything happens in your browser:
 
 1. **Match database** — once a day it reads every match report in your division: both teams' engine zone ratings, formations, styles, advanced tactics, weather, score.
-2. **Self-calibration** — it refits its match model on that database (Poisson likelihood; the smoothest parameters that fit as well as the best) and its training-growth rates from your players' exact per-session gains.
+2. **Self-calibration** — it refits its match model on that database (Poisson likelihood over a grid, averaged by likelihood so the pick is smooth) and its training-growth rates from your players' exact per-session gains.
 3. **Graded forecasts** — before each match it records the plan and the forecast; after it, it grades the forecast against the result and against the pundits. See **Auto → What I've learned**.
 
 Code improvements ship through this repo and reach you automatically.
 
 ## 📐 The model, briefly
 
-- **Ratings**: weighted position skills (main ×2 secondary, small physical weight) × position/side fit × fitness × form × experience, converted to engine "stars".
+- **Ratings**: weighted position skills (main ×2 secondary, small physical weight) × position/side fit × the game's **Affected Quality** (its own condition-weighted rating: form, experience, happiness, fitness), converted to engine "stars".
 - **Opponent**: their skills are hidden, so it uses the engine's own zone ratings from their recent matches, their usual shape, quality grades and anything your scout has observed.
 - **Goals**: lane-by-lane attack vs defence, keeper, midfield and passing style → expected goals → win/draw/loss. Shown odds lean 25% on the pundits.
 - **Player value**: growth by potential grade, −25%/year from 21, skill loss from 27; compared at 26 and over five seasons so a 17- and a 24-year-old are judged fairly.
