@@ -2,6 +2,28 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-05 — v0.25.4: the game's own Affected Quality; form re-read before planning
+
+- **Found (user's panel, v0.25.3):** the plan still benched Zapata and Brekhun; health said "Form/happiness not
+  read in 6 h" for 17 of 18 players, and the failed actions showed "Not logged in" from orders/training/contracts.
+  The plan was built on old condition: Brekhun was Very Bad then, Normal now.
+- **Why it kept the buys out:** the model guessed condition from form/experience/happiness/fitness — but the
+  game prints the answer. The lineup tiles show **Brekhun Q68 / AQ55** and **Rymarz Q63 / AQ65**; Zapata Q68 /
+  AQ65 vs Farag Q64 / AQ65. Affected Quality is what the engine plays them at, and it already includes form,
+  experience, happiness and fitness. The fitted `formFactor` capped the happiness term at −6% (a hedge when only
+  one unhappy player was in the fit), which over-rated Brekhun by ~10%.
+- **Changed:** `slotScore` uses `aqFactor` = Affected Quality / Quality when the squad row carries both
+  (sanity-checked to 0.55–1.3 so a misread grade can't halve the squad); the fitted factors stay as the fallback
+  for players without the number. The Squad tab shows `aq N` and `happy N%`, and the Match tab prints the
+  players just outside the XI with the reason ("affected quality 55 (quality 68) · happiness 22%").
+- **Data freshness:** the early block now re-reads every pool player's page older than **6 h** (`DETAILS_EVERY`)
+  before planning — not only during the 2-hourly full refresh, which was not running.
+- **Session:** `fetchDoc` records when the game answers with the login page; the health check shows a red item
+  ("reload pmanager.org"), and `refreshAll` no longer marks itself done when the squad page or a login page
+  failed (it retried nothing for two hours before).
+- **Not a code bug:** both buys are genuinely below their quality right now (Brekhun 22% happy, Zapata 66%).
+  The panel now says so; happiness recovers 5%/day with minutes, or with a wage 25% above his ask.
+
 ## 2026-12-05 — v0.25.3: the pass froze the page; orders still old
 
 - **Reported:** opening the fixtures page started the autopilot again ("Later matches…") and froze the page;

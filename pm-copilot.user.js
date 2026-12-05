@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.3
+// @version      0.25.4
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.3';
+  const VERSION = '0.25.4';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -892,7 +892,8 @@
       if (meta && !/utf-?8/i.test(meta)) html = new TextDecoder(meta).decode(buf);
     }
     const doc = new DOMParser().parseFromString(html, 'text/html');
-    if (!/logout/i.test(html) && /type=["']?password/i.test(html)) throw new Error('Not logged in');
+    if (!/logout/i.test(html) && /type=["']?password/i.test(html)) { db.sessionLostAt = Date.now(); throw new Error('Not logged in'); }
+    db.sessionOkAt = Date.now();
     readFunds(doc);
     return { doc, url: res.url || url };
   }
@@ -933,12 +934,13 @@
     // a page change mid-refresh restarts the sweep (the timestamp is written at the end); a page read in the last
     // few minutes is skipped so an interrupted refresh resumes instead of fetching everything again
     const done = (db.refreshPages = db.refreshPages || {});
+    let ok = true;
     for (const [k, f] of Object.entries(PAGES)) {
       if (!force && done[k] && now() - done[k] < 10 * 60e3) { log.push(`${k}: read ${Math.round((now() - done[k]) / 60e3) || 1} min ago`); continue; }
       progress(`Reading ${k}…`);
       let got = null;
-      try { got = await grab(f()); log.push(got || `${k}: nothing recognised`); } catch (e) { log.push(`${k}: ${e.message}`); }
-      if (k === 'squad' && !got) logAction('refresh', 'Squad page not read — the plan is using an old squad', false);
+      try { got = await grab(f()); log.push(got || `${k}: nothing recognised`); } catch (e) { log.push(`${k}: ${e.message}`); if (/not logged in/i.test(e.message)) ok = false; }
+      if (k === 'squad' && !got) { logAction('refresh', 'Squad page not read — the plan is using an old squad', false); ok = false; }
       done[k] = now();
       save();
       await sleep(150);
@@ -965,11 +967,13 @@
       try { await grab('/ver_jogador.asp?jog_id=' + p.id); } catch (e) { /* non-critical */ }
       await sleep(120);
     }
-    db.lastRefresh = now();
+    // a refresh where the game answered with the login page (or the squad never parsed) is not a refresh —
+    // keep it due so the next pass retries instead of trusting week-old data for two hours
+    if (ok) db.lastRefresh = now();
+    else logAction('refresh', 'Refresh incomplete — the next pass retries', false);
     save();
     return log;
   }
-
   /* =========================================================================
    * Opponent scouting
    * ======================================================================= */
@@ -1048,7 +1052,13 @@
     const h = isFinite(p.happiness) ? Math.max(-0.06, -0.33 * (1 - p.happiness / 100)) : 0;
     return Math.exp((f >= 0 ? 0.04 * (f - 2) : 0) + (e >= 0 ? 0.029 * (e - 4) : 0) + h);
   };
-  const slotScore = (p, slot) => roleSkill(p, slot.line) * posFactor(p, slot) * fitFactor(p.fit) * formFactor(p);
+  /* The game's own condition-weighted rating: Affected Quality over Quality, read from the squad page.
+   * It is the number the engine plays the player at (Brekhun Q68 → AQ55 while 22% happy), so it beats our
+   * fitted form/fitness factors whenever it is present. Sanity-checked: a misread (e.g. a grade index) would
+   * give a ratio far outside 0.55–1.3 and is ignored. */
+  const aqFactor = p => (isFinite(p.aq) && isFinite(p.q) && p.q > 0 && p.aq / p.q >= 0.55 && p.aq / p.q <= 1.3
+    ? p.aq / p.q : fitFactor(p.fit) * formFactor(p));
+  const slotScore = (p, slot) => roleSkill(p, slot.line) * posFactor(p, slot) * aqFactor(p);
 
   function hungarian(cost) {
     const n = cost.length, m = cost[0].length, INF = 1e18;
@@ -3523,6 +3533,7 @@
     const nextMs = db.next?.date ? dmyMs(db.next.date) : null, toKick = nextMs ? (nextMs - now()) / 3600e3 : null;
     if (h(db.lastPilotAt) > 1.5 && toKick != null && toKick < 24) add('pilot', 'bad', `Autopilot last ran ${hrs(h(db.lastPilotAt))} ago and the next match is within a day — keep a pmanager tab open, or press Run now.`);
     const sq = db.squad;
+    if (db.sessionLostAt && (!db.sessionOkAt || db.sessionLostAt > db.sessionOkAt) && h(db.sessionLostAt) < 3) add('session', 'bad', 'The game answered the script with the login page — reload pmanager.org (or sign in again). Forms, squad and orders could not be read until then; the plan below may use older data.');
     if (!sq) add('squad', 'bad', 'No squad read yet.');
     else {
       if (h(sq.at) > 2) add('squad', 'bad', `Squad last read ${hrs(h(sq.at))} ago — signings and sales since then aren't in the plan.`);
@@ -3570,6 +3581,7 @@
   }
   let piloting = false;
   const PILOT_EVERY = 60 * 60e3; // a page load inside this window never restarts the autopilot (an open tab still gets one every 30 min); the heavy work is daily
+  const DETAILS_EVERY = 6 * 3600e3; // form/experience/happiness decide close calls — refresh them before planning
   async function autoPilot({ forceOrders = false } = {}) {
     if (piloting) return;
     piloting = true;
@@ -3585,6 +3597,10 @@
        * 10 min and his own page (form, talent, integration) before the plan can place him. */
       if (!db.squad?.at || now() - db.squad.at > 10 * 60e3) await step('Squad', () => grab(PAGES.squad()));
       for (const p of (db.squad?.players || []).filter(p => p.id && p.tier !== 3 && !db.details[p.id])) { await step('New player', () => grab('/ver_jogador.asp?jog_id=' + p.id)); await sleep(120); }
+      // Condition decides the close calls: a plan built on week-old form benched Brekhun (Very Bad then, Normal
+      // now) and set Zapata level with Farag. Read every pool player's page when it is older than DETAILS_EVERY.
+      const staleD = (db.squad?.players || []).filter(p => p.id && p.tier !== 3 && (!db.details[p.id]?.at || now() - db.details[p.id].at > DETAILS_EVERY));
+      for (const p of staleD) { await step('Player form', () => grab('/ver_jogador.asp?jog_id=' + p.id)); await sleep(120); }
       const nextFresh = db.next?.at && now() - db.next.at < 6 * 3600e3;
       if (db.next && nextFresh && db.prefs.autoApply) await step('Match orders', () => applyOrders({ force: forceOrders, quick: true }));
       if (db.prefs.autoRefresh && (!db.lastRefresh || now() - db.lastRefresh > 2 * 3600e3)) await step('Refreshing data', () => refreshAll(setStatus));
@@ -3844,6 +3860,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
       <div class="row sp"><div><span class="big">${formLabel(best.f)}</span> <span class="xs mut">${esc(formDetail(best.f))}</span></div><span class="seg">${[['points', 'Pts'], ['avoid', 'No loss'], ['win', 'Win'], ['ranking', 'Rank']].map(([k, l]) => `<button data-obj="${k}" class="${db.prefs.objective === k ? 'on' : ''}">${l}</button>`).join('')}</span></div>
       <div class="row wr" style="margin:6px 0 8px">${chip(best.style)}${chip(best.passing + ' passing')}${chip('Attack ' + plan.pref)}${plan.captain ? chip('C ' + surname(plan.captain.p.name)) : ''}${plan.pens ? chip('Pen ' + surname(plan.pens.p.name)) : ''}</div>
       ${pitch(best.xi)}
+      ${benchLine(plan)}
       ${plan.current?.r ? `<div class="xs mut" style="margin-top:6px">Saved lineup ${formLabel(plan.current.form)} ${plan.current.style}/${plan.current.passing}: win ${pct(shown(plan.current.r).w)}</div>` : ''}
       <div class="row" style="margin-top:8px"><button class="btn p" data-act="apply">${db.prefs.autoSave ? 'Apply & save now' : 'Fill orders now'}</button><button class="btn" data-act="copy">Copy</button>${db.next?.ordersUrl ? `<a class="btn" href="${esc(db.next.ordersUrl)}">Open orders</a>` : ''}</div>`);
     if (o) {
@@ -3897,11 +3914,23 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     const solve = M => { if (M.length < slots.length) return -Infinity; const asg = hungarian(slots.map((s, i) => M.map(R => 40 - R[i]))); return sum(slots.map((s, i) => M[asg[i]][i])); };
     const gain = solve([...rows, slots.map(s => slotScore(p, s))]) - solve(rows);
     const why = [];
+    if (isFinite(p.aq) && isFinite(p.q) && p.q > 0) why.push(`affected quality ${p.aq} (quality ${p.q})${isFinite(p.happiness) && p.happiness < 90 ? ` · happiness ${p.happiness}%` : ''}`);
     const fi = FORM_SCALE.findIndex(x => norm(x) === norm(p.form || ''));
-    if (fi >= 0 && fi !== 2) why.push(`form ${p.form} (${Math.round((Math.exp(0.04 * (fi - 2)) - 1) * 100)}%)`);
-    if (isFinite(p.fit) && p.fit < 95) why.push(`fitness ${p.fit}% (${Math.round((fitFactor(p.fit) - 1) * 100)}%)`);
+    if (!(isFinite(p.aq) && isFinite(p.q))) {
+      if (fi >= 0 && fi !== 2) why.push(`form ${p.form} (${Math.round((Math.exp(0.04 * (fi - 2)) - 1) * 100)}%)`);
+      if (isFinite(p.fit) && p.fit < 95) why.push(`fitness ${p.fit}% (${Math.round((fitFactor(p.fit) - 1) * 100)}%)`);
+    }
     if (p.sides && !p.sides.includes(mine.s.lane)) why.push(`${mine.s.code} is out of side (−10%)`);
     return { slot: mine.s.code, gain, holder: mine.holder?.p.name, why };
+  }
+  // Under the pitch: the best-rated players who are *not* starting, with what keeps them out.
+  function benchLine(plan) {
+    if (!plan?.best) return '';
+    const out = plan.pool.filter(p => !plan.best.xi.some(x => x.p.id === p.id) && isFinite(p.q) && p.q > 0)
+      .sort((a, b) => b.q - a.q).slice(0, 3)
+      .map(p => { const g = benchGap(p, plan); if (!g) return null; return `${surname(p.name)} Q${p.q}${g.why?.length ? ` — ${g.why.join(', ')}` : ' — just below the starter'}`; })
+      .filter(Boolean);
+    return out.length ? `<div class="xs mut" style="margin-top:6px">Just outside: ${esc(out.join(' · '))}</div>` : '';
   }
   function viewSquad() {
     if (!db.squad) return `<div class="empty">No squad yet.<div style="margin-top:8px"><button class="btn p" data-act="pilot">Fetch everything</button></div></div>`;
@@ -3915,7 +3944,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     let h = sec('squad', 'Squad', `<table><tr><th>Player</th><th>Pos</th><th class="n">Age</th><th class="n">Fit</th><th class="n">Rtg</th><th class="n" title="Projected rating at 26">@26</th><th class="n">Yrs</th><th></th></tr>${all.map(p => {
       const f = p.t?.fit;
       const g = !inXI.has(p.name) && pool.some(q => q.name === p.name) ? benchGap(p, plan) : null;
-      return `<tr class="${ex.has(p.name) ? 'off' : ''}"><td>${esc(p.name)}<div class="xs mut">${[p.t?.quality, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form].filter(Boolean).map(esc).join(' · ')}</div></td><td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td><td class="n">${p.age ?? ''}</td><td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td><td class="n">${f1(roleSkill(p, p.line || 'M'))}</td><td class="n">${(() => { const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan); const d = v.at26 - v.now; return `${f1(v.at26)}${d > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d)}</div>` : ''}`; })()}</td><td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td><td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : g ? `<span class="xs mut" title="${esc(g.noSlot ? 'The planned shape has no slot in his line' : `${g.gain >= 0 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)} XI points today${g.holder ? ' (in slot for ' + g.holder + ')' : ''}${g.why.length ? ' — ' + g.why.join(' · ') : ' — just below the starter'}`)}">${esc(g.noSlot ? 'no slot' : `${g.slot} ${g.gain >= -0.049 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)}`)}</span>` : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td></tr>`;
+      return `<tr class="${ex.has(p.name) ? 'off' : ''}"><td>${esc(p.name)}<div class="xs mut">${[p.t?.quality, isFinite(p.aq) && `aq ${p.aq}`, p.t?.potential && 'pot ' + p.t.potential, p.form && 'form ' + p.form, isFinite(p.happiness) && p.happiness < 90 && `happy ${p.happiness}%`].filter(Boolean).map(esc).join(' · ')}</div></td><td class="xs" style="white-space:nowrap">${esc(p.line || '?')} ${esc(p.sides || '')}</td><td class="n">${p.age ?? ''}</td><td class="n">${isFinite(f) ? `<span style="color:${f < 80 ? 'var(--bad)' : f < 90 ? 'var(--warn)' : 'inherit'}">${f}</span>` : ''}</td><td class="n">${f1(roleSkill(p, p.line || 'M'))}</td><td class="n">${(() => { const v = valuePath({ ...p, potential: p.t?.potential }, { line: p.line || 'M', lane: (p.sides || 'C')[0], code: '' }, plan); const d = v.at26 - v.now; return `${f1(v.at26)}${d > 0.4 ? `<div class="xs" style="color:var(--good)">+${f1(d)}</div>` : ''}`; })()}</td><td class="n">${p.c ? `<span style="color:${p.c.years <= 1 ? 'var(--bad)' : 'inherit'}">${p.c.years}</span>` : ''}</td><td style="white-space:nowrap">${inXI.has(p.name) ? chip(inXI.get(p.name), 'g') : g ? `<span class="xs mut" title="${esc(g.noSlot ? 'The planned shape has no slot in his line' : `${g.gain >= 0 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)} XI points today${g.holder ? ' (in slot for ' + g.holder + ')' : ''}${g.why.length ? ' — ' + g.why.join(' · ') : ' — just below the starter'}`)}">${esc(g.noSlot ? 'no slot' : `${g.slot} ${g.gain >= -0.049 ? '+' : '−'}${Math.abs(g.gain).toFixed(1)}`)}</span>` : ''} <button class="btn" data-ex="${esc(p.name)}" title="${ex.has(p.name) ? 'Make him available again' : 'Leave him out of the next match only'}">${ex.has(p.name) ? 'back' : 'out'}</button></td></tr>`;
     }).join('')}</table><div class="xs mut" style="margin-top:6px">“out” leaves a player out of the next match only (he’s back automatically after it). Rtg = weighted position skills (0–20). A non-starter’s mark is his best slot in the plan and what playing him would change the XI by today — condition, fitness and side already counted; hover for the reason.</div>`, { right: `${pool.length} available` });
     const Y = youthMoves(plan);
     const yt = [
