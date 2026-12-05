@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.2
+// @version      0.25.3
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.2';
+  const VERSION = '0.25.3';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -1610,8 +1610,8 @@
   }
 
   let planCache = { v: -1, plan: null };
-  function computePlan() {
-    const key = dataVersion + ':' + db.prefs.objective;
+  function computePlan({ mots = true } = {}) {
+    const key = dataVersion + ':' + db.prefs.objective + (mots ? '' : ':nm');
     if (planCache.v === key) return planCache.plan;
     const pool = squadPool();
     if (pool.length < 11) return (planCache = { v: key, plan: { error: 'I need your squad first — press “Refresh all” in the Data tab.' } }).plan;
@@ -1668,7 +1668,9 @@
     const penScore = p => (p.penalties ? denomIdx(p.penalties) * 5 : 0) + 0.5 * ((p.sk?.FIN || 0) + (p.sk?.TEC || 0));
     const pens = starters.filter(x => x.slot.line !== 'GK').sort((a, b) => penScore(b.p) - penScore(a.p))[0];
     const plan = { best, alts, opp, oppSide, attitudes, pref, prefs, current, captain, pens, home, pool, cal, total: results.length };
-    plan.mots = motsPlan(plan);
+    // The MOTS plan simulates the rest of the season (thousands of Monte Carlo runs); later-match orders don't
+    // use it, so applyUpcoming asks for a plan without it — that pass used to freeze the page for seconds.
+    if (mots) plan.mots = motsPlan(plan);
     planCache = { v: key, plan };
     return plan;
   }
@@ -1738,10 +1740,15 @@
       return { f, key, opp, home, cup, n, m, bot: teamByName(opp)?.bot, gain: value(m) - value(n) - MOTS_LOSS_COST * m.l, next: key === nextK };
     });
     const left = S.left - S.pending.filter(k => k !== nextK).length;
+    // nothing left to spend (2 used): the table simulation is the expensive part and there is no choice to make
+    if (left <= 0) return { ...S, left, rows, picks: [], use: false, nextKey: nextK };
     const table = seasonTable(rows, plan.best.z, me);
     if (table) {
       // league rows: their worth comes from the table simulation; cup ties keep their knockout value (in points)
-      const opts = [...rows.filter(r => !r.cup), ...(table.playoff ? [table.playoff] : [])];
+      // only the fixtures that individually gain most can win a slot — enumerating every pair of a 20-fixture
+      // run costs more than it is worth (the subsets are the expensive part of the season simulation)
+      const cand = rows.filter(r => !r.cup).sort((a, b) => b.gain - a.gain).slice(0, left + 2);
+      const opts = [...cand, ...(table.playoff ? [table.playoff] : [])];
       const cupGain = r => r.gain * PTS_VALUE;
       const subsets = [[]];
       for (const o of [...opts, ...rows.filter(r => r.cup)]) for (const sub of subsets.slice()) if (sub.length < left) subsets.push([...sub, o]);
@@ -2787,7 +2794,14 @@
    * so a match the autopilot can't reach in time (no tab open) still plays an opponent-specific lineup and
    * Advanced Options — not Default Orders. No MOTS here: when a match becomes the next one it is re-planned with
    * scouting, weather and the MOTS plan. */
-  async function applyUpcoming() {
+  async function applyUpcoming(plan0 = null) {
+    const cur = plan0 || computePlan();
+    if (!cur || cur.error) return [];
+    // Cheap guard: later-match orders only need rewriting when the next match's plan or the fixture list moved.
+    // Re-planning every fixture each pass (each plan was a full season MOTS simulation) froze the page.
+    const guard = JSON.stringify([planSignature(cur), db.next?.date, db.next?.home, db.next?.away, db.prefs.system,
+      ...(db.fixtures?.list || []).filter(f => !f.score).map(f => fixtureKey(f) + '|' + f.date)]);
+    if (db.upcomingOrders?.guard === guard && (db.upcomingOrders.list || []).every(x => x.saved)) return [];
     const { doc } = await fetchDoc('/titulares_v3.asp');
     const sel = doc.querySelector('select[name="lista_j"]');
     const me = db.me.name || '';
@@ -2800,7 +2814,7 @@
         const [, opp, date, ha] = g.m, home = ha === 'H';
         db.next = { home: home ? me : opp, away: home ? opp : me, date, weAreHome: home, comp: 'League', ordersUrl: g.url };
         planCache = { v: -1, plan: null };
-        const plan = computePlan();
+        const plan = computePlan({ mots: false }); // later matches never get MOTS
         if (plan.error) continue;
         const key = matchKey();
         const sig = planSignature({ ...plan, mots: null });
@@ -2808,14 +2822,17 @@
         const p = (db.prep[key] = db.prep[key] || {});
         status.push({ opp, date, key });
         if ((p.early?.sig === sig && p.early.saved) || (p.orders?.sig === sig && p.orders.saved)) continue; // up to date and saved
+        // a later match that would not save is retried on a cooldown, not on every pass (each retry loads the
+        // lineup editor in a frame and waits for it — the page feels frozen while that happens)
+        if (p.early?.sig === sig && p.early.failAt && now() - p.early.failAt < 2 * 3600e3) continue;
         const dplan = { ...plan, mots: plan.mots && { ...plan.mots, use: false } };
         const res = await withFrame(g.url, lineupReady, async ctx => { const r = applyPlan(dplan, ctx); return { ...r, saved: r.xiOk ? await saveOrders(ctx) : false }; });
-        p.early = { sig, at: now(), saved: res.saved };
+        p.early = { sig, at: now(), saved: res.saved, failAt: res.saved ? null : now() };
         out.push(`${opp} (${date}): ${formLabel(plan.best.f)} ${plan.best.style}/${plan.best.passing}${res.saved ? '' : ' — not saved'}`);
         await sleep(150);
       }
     } finally { db.next = keep; planCache = { v: -1, plan: null }; save(); }
-    db.upcomingOrders = { at: now(), list: status.map(x => ({ ...x, saved: !!(db.prep[x.key]?.early?.saved || db.prep[x.key]?.orders?.saved) })) };
+    db.upcomingOrders = { at: now(), guard, list: status.map(x => ({ ...x, saved: !!(db.prep[x.key]?.early?.saved || db.prep[x.key]?.orders?.saved) })) };
     if (out.length) logAction('orders', 'Later matches: ' + out.join(' · '));
     return out;
   }
@@ -2828,7 +2845,7 @@
   }
 
   // Loads a game page in a hidden same-origin frame so its own scripts run, then hands over { doc, win }.
-  function withFrame(url, ready, fn, timeout = 20000) {
+  function withFrame(url, ready, fn, timeout = 12000) {
     return new Promise((resolve, reject) => {
       const f = document.createElement('iframe');
       f.style.cssText = 'position:fixed;width:1200px;height:900px;left:-3000px;top:0;opacity:0;pointer-events:none';
@@ -2869,8 +2886,10 @@
     const p = prep();
     // Skipped only when the plan is unchanged AND the last write really landed. A failed save used to stamp the
     // signature anyway, so it was never retried and a new signing could sit outside the orders indefinitely.
-    const settled = p.orders && p.orders.sig === sig && !p.orders.failed?.length && (p.orders.saved || !db.prefs.autoSave);
+    const settled = p.orders && p.orders.sig === sig && p.orders.verified !== false && !p.orders.failed?.length && (p.orders.saved || !db.prefs.autoSave);
     if (!force && settled) return null; // already applied — keep manual tweaks
+    // a save that just failed retries on a short cooldown: each attempt loads the lineup editor and waits for it
+    if (!force && p.orders?.sig === sig && p.orders.failAt && now() - p.orders.failAt < 5 * 60e3) return null;
     const run = async ctx => {
       const res = applyPlan(plan, ctx);
       const saved = res.xiOk && db.prefs.autoSave ? await saveOrders(ctx) : false;
@@ -2899,7 +2918,7 @@
         if (!res.verified) logAction('orders', `Saved orders don't match the plan on re-reading (missing: ${missing.join(', ') || '—'}; style ${back.style}/${back.passing})`, false);
       } catch (e) { logAction('orders', 'Could not re-read the saved orders: ' + e.message, false); }
     }
-    p.orders = { sig, at: now(), saved: res.saved, verified: res.verified, failed: res.failed };
+    p.orders = { sig, at: now(), saved: res.saved, verified: res.verified, failed: res.failed, failAt: res.saved ? null : now() };
     // The game plays Default Orders whenever a match has none saved — so when the autopilot misses a match (no tab
     // open) the fallback is our latest plan, not an old manual lineup. Never MOTS there.
     if (res.saved && db.defaultOrdersSig !== sig) {
@@ -3531,7 +3550,7 @@
         if (!p.orders) add('orders', db.prefs.autoApply ? 'bad' : 'warn', 'No orders saved for the next match yet.');
         else if (!p.orders.saved) add('orders', 'bad', 'Orders for the next match were filled in but NOT saved.');
         else if (p.orders.verified === false) add('orders', 'bad', 'Saved orders for the next match don\'t match the plan on re-reading.');
-        else if (p.orders.sig !== sig) add('orders', 'warn', 'The plan changed since the orders were saved — the next run re-saves them.');
+        else if (p.orders.sig !== sig) add('orders', toKick != null && toKick < 3 ? 'bad' : 'warn', 'The plan changed since the orders were saved — the next run re-saves them.');
         if (db.prefs.autoEvents && p.events?.sig !== sig) add('events', 'warn', "Match events don't follow the current plan yet.");
       }
     }
@@ -3550,7 +3569,7 @@
     return out;
   }
   let piloting = false;
-  const PILOT_EVERY = 5 * 60e3; // a page load inside this window doesn't restart the autopilot
+  const PILOT_EVERY = 60 * 60e3; // a page load inside this window never restarts the autopilot (an open tab still gets one every 30 min); the heavy work is daily
   async function autoPilot({ forceOrders = false } = {}) {
     if (piloting) return;
     piloting = true;

@@ -2,6 +2,24 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-05 — v0.25.3: the pass froze the page; orders still old
+
+- **Reported:** opening the fixtures page started the autopilot again ("Later matches…") and froze the page;
+  the next match's Starting Eleven still had Farag (CM) and Rymarz (CF) instead of Zapata and Brekhun.
+- **Why it froze:** `applyUpcoming` re-planned every later fixture on every pass, and each plan ran `motsPlan` →
+  `seasonTable` (3000 Monte-Carlo seasons over the division, plus a subset of every MOTS pair). It then loaded
+  each fixture in a hidden frame that could wait the full 20 s timeout, once per pass, whenever a save had
+  failed (the failed save was retried forever).
+- **Fixed:** later-match plans are computed with `mots: false` (they never use MOTS) and are skipped entirely
+  when the next match's plan signature and the fixture list are unchanged (`db.upcomingOrders.guard`); a failed
+  later match retries after 2 h, a failed next-match save after 5 min; frame timeout 12 s. `motsPlan` returns at
+  once when both MOTS are used, and only the top `left + 2` fixtures by individual gain are enumerated.
+- **Frequency:** a page load only starts a pass if the last one began over an hour ago (was 5 min). An open tab
+  still gets one every 30 min; the heavy work stays daily (crawl 20 h, elite 7 d, refit 20 h/20 games, scan 12 h,
+  refresh 2 h).
+- **Orders:** the health check now marks "plan changed since the orders were saved" as failing (red) inside 3 h
+  of kick-off instead of a warning.
+
 ## 2026-12-05 — v0.25.2: signings not in the XI
 
 - **Found (live site, signed in):** the game's saved orders for 05/12 @ ases e duques had Farag (CM) and
