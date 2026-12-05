@@ -2,6 +2,24 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-05 — v0.25.5: cup matches were invisible to the next-match parser
+
+- **Root cause of "my buys are not in the next match":** the next match is a **PManager Pre-Season Cup tie**
+  (05/12 @ ases e duques). Cup and friendly pages have no pundit line ("distributed as follows … win %"), and
+  `parseNextMatchPage` required it — it returned null, so `db.next` stayed on the next **league** match
+  (09/12 vs Umtata). The panel planned and saved orders for that league match; today's cup XI was never touched.
+  The lineup dropdown still lists "vs ases e duques @ 05/12/2026 (A)" first, which is what the user was looking at.
+- **Fixed:** the parser falls back to the page header for cup/friendly ties — home/away from
+  `.rh-team--home/--away .rh-team__name`, date from `.pj`, competition from the header line ("PManager
+  Pre-Season (105) Cup"), kickoff from `.pj-kick`, weather from "Weather Forecast … Referee". Odds and points stay
+  null, which the rest of the model already handles. The early block also re-reads the next match when it is over 2 h
+  old, so a fixture change reaches the plan without waiting for the 2-hourly refresh.
+- **Verified live:** the parser logic returns `home ases e duques / away Joburg Vikings / 05/12/2026 /
+  PManager Pre-Season (105) Cup / Rain / 19:00` on the signed-in page. `p.aq` confirmed as the number (55/65) via
+  `.sq-av .sq-gn`, so the v0.25.4 Affected-Quality rating is reading the right element.
+- **Player ratings (game's own AQ):** Brekhun Q68 → **AQ55** (happiness 22%), Rymarz Q63 → AQ65; Zapata Q68 →
+  AQ65, Farag Q64 → AQ65. On paper the buys are better; by condition they are not, and the panel now says so.
+
 ## 2026-12-05 — v0.25.4: the game's own Affected Quality; form re-read before planning
 
 - **Found (user's panel, v0.25.3):** the plan still benched Zapata and Brekhun; health said "Form/happiness not

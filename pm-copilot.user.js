@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.25.4
+// @version      0.25.5
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.25.4';
+  const VERSION = '0.25.5';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -549,26 +549,39 @@
 
   function parseNextMatchPage(doc) {
     const ft = flatText(doc.body);
-    const ex = ft.match(/distributed as follows:\s*(.+?) win:\s*(\d+)%;\s*draw:\s*(\d+)%;\s*(.+?) win:\s*(\d+)%/i);
-    if (!ex) return null;
-    // the pundits' line doesn't always name the home side first — the fixture list decides
-    const a1 = clean(ex[1]), a2 = clean(ex[4]);
-    const fx = (db.fixtures?.list || []).find(f => !f.score && [norm(a1), norm(a2)].includes(norm(f.home)) && [norm(a1), norm(a2)].includes(norm(f.away)));
-    const flip = !!fx && norm(fx.home) === norm(a2);
-    const home = flip ? a2 : a1, away = flip ? a1 : a2;
     const t = docText(doc.body);
     const m = re => (t.match(re) || [])[1];
+    const ex = ft.match(/distributed as follows:\s*(.+?) win:\s*(\d+)%;\s*draw:\s*(\d+)%;\s*(.+?) win:\s*(\d+)%/i);
+    const pj = doc.querySelector('.pj') || doc.body;
+    let home, away, odds = null, points = null, comp = '';
+    if (ex) {
+      // league: the pundits' line doesn't always name the home side first — the fixture list decides
+      const a1 = clean(ex[1]), a2 = clean(ex[4]);
+      const fx = (db.fixtures?.list || []).find(f => !f.score && [norm(a1), norm(a2)].includes(norm(f.home)) && [norm(a1), norm(a2)].includes(norm(f.away)));
+      const flip = !!fx && norm(fx.home) === norm(a2);
+      home = flip ? a2 : a1; away = flip ? a1 : a2;
+      odds = { home: +ex[flip ? 5 : 2] / 100, draw: +ex[3] / 100, away: +ex[flip ? 2 : 5] / 100 };
+      comp = fx?.type || clean(m(/(Rnd\.\s*\d+\s*Lg\.)/) || '');
+      points = { win: num(m(/Victory points\s*\n?\s*([+-]?\d+)/i)), draw: num(m(/Draw points\s*\n?\s*([+-]?\d+)/i)), loss: num(m(/Defeat points\s*\n?\s*([+-]?\d+)/i)) };
+    } else {
+      // Cup and friendly pages carry no pundit line at all. They used to be rejected, so the script kept
+      // planning the next league match while a cup tie was the real next match — its orders never reached it.
+      const hn = doc.querySelector('.rh-team--home .rh-team__name'), an = doc.querySelector('.rh-team--away .rh-team__name');
+      if (!hn || !an) return null;
+      home = clean(hn.textContent); away = clean(an.textContent);
+      comp = clean(t.split('\n').find(x => /(Pre-Season|Cup|Friendl|Lg\.)/i.test(x) && !/Orders|Venue|Weather|Referee|Next Match|Starting/i.test(x)) || '');
+    }
     for (const a of doc.querySelectorAll('a[href*="equipa="]')) {
       const tx = norm(a.textContent);
       if (tx === norm(home) || tx === norm(away)) db.teamLinks[tx] = hrefOf(a);
     }
-    const date = m(/(\d{1,2}\/\d{1,2}\/\d{4})\s*\n/);
     db.next = {
-      home, away, date,
-      odds: { home: +ex[flip ? 5 : 2] / 100, draw: +ex[3] / 100, away: +ex[flip ? 2 : 5] / 100 },
-      comp: fx?.type || clean(m(/(Rnd\.\s*\d+\s*Lg\.)/) || ''),
-      weather: clean(m(/Weather Forecast\s*\n([^\n]+)/i)),
-      points: { win: num(m(/Victory points\s*\n?\s*([+-]?\d+)/i)), draw: num(m(/Draw points\s*\n?\s*([+-]?\d+)/i)), loss: num(m(/Defeat points\s*\n?\s*([+-]?\d+)/i)) },
+      home, away,
+      date: (docText(pj).match(/(\d{1,2}\/\d{1,2}\/\d{4})/) || [])[1] || m(/(\d{1,2}\/\d{1,2}\/\d{4})\s*\n/),
+      odds, comp,
+      weather: clean((ft.match(/Weather Forecast\s*([A-Za-z ]+?)\s*Referee/i) || [])[1]) || clean(m(/Weather Forecast\s*\n([^\n]+)/i)),
+      points,
+      kickoff: clean(doc.querySelector('.pj-kick')?.textContent || ''),
       at: now(),
     };
     resolveSides();
@@ -3601,6 +3614,9 @@
       // now) and set Zapata level with Farag. Read every pool player's page when it is older than DETAILS_EVERY.
       const staleD = (db.squad?.players || []).filter(p => p.id && p.tier !== 3 && (!db.details[p.id]?.at || now() - db.details[p.id].at > DETAILS_EVERY));
       for (const p of staleD) { await step('Player form', () => grab('/ver_jogador.asp?jog_id=' + p.id)); await sleep(120); }
+      // the next match itself can change (a cup tie, the page's own deadline) — keep it at most 2 h old even
+      // when the full refresh is not due, or the orders go to the wrong fixture
+      if (!db.next?.at || now() - db.next.at > 2 * 3600e3) await step('Next match', () => grab(PAGES.next()));
       const nextFresh = db.next?.at && now() - db.next.at < 6 * 3600e3;
       if (db.next && nextFresh && db.prefs.autoApply) await step('Match orders', () => applyOrders({ force: forceOrders, quick: true }));
       if (db.prefs.autoRefresh && (!db.lastRefresh || now() - db.lastRefresh > 2 * 3600e3)) await step('Refreshing data', () => refreshAll(setStatus));
