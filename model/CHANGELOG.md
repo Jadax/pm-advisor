@@ -2,6 +2,16 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-06 — v0.26.1: free-agent offers must beat the asking wage
+
+- **Reported:** the game refused an offer for a free agent with "You must respect the asking price for this
+  player" — wage 1.000 = his minimum asked wage 1.000, fee 12 × wage = $12.000.
+- **Rule:** a free agent's fee is 12 × the wage you offer, and the offer must be **above** his asking wage; an
+  equal amount is rejected (the form's +5%/+10% presets exist for this).
+- **Fixed:** the board budgets `freeWage(c) = ceil(ask × 1.05)` for free agents (fee, a season of wages and the
+  wage-roof check all use the offered wage), and the Expect column reads "offer 1.050/wk · 12×" instead of
+  "signing fee". The buy list's note says so too. `FREE_BID` is the single place to change the margin.
+
 ## 2026-12-05 — v0.26.0: cleanup pass (no behaviour change)
 
 - **Duplication removed:** `DENOM_ALT()` is now the only grade alternation (DENOM_RE, firstGrade, potGrades,

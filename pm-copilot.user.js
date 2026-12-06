@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.26.0
+// @version      0.26.1
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.26.0';
+  const VERSION = '0.26.1';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -2324,6 +2324,10 @@
   };
   const searchUrl = o => '/procurar.asp?action=proc_jog&' + new URLSearchParams({ ...SEARCH_BASE, ...o }).toString();
   const AUCTION_RATIO = 0.5; // sale fee / player Value, from completed transfers (ttransfer.asp)
+  // Free agents: the fee is 12 × the wage you offer, and the game refuses an offer equal to the asking wage
+  // ("You must respect the asking price") — offer 5% above it.
+  const FREE_BID = 1.05;
+  const freeWage = c => Math.ceil((c.wage || 0) * FREE_BID);
   // Fees spread widely around that (median 0.46, 90th percentile ~2×): log-normal with this log-sd.
   const AUCTION_SPREAD = 1.15;
   const normCdf = z => { const t = 1 / (1 + 0.2316419 * Math.abs(z)); const d = 0.3989423 * Math.exp(-z * z / 2) * t * (0.3193815 + t * (-0.3565638 + t * (1.781478 + t * (-1.821256 + t * 1.330274)))); return z > 0 ? 1 - d : d; };
@@ -2608,17 +2612,19 @@
     for (const c of cands) {
       const fairP = fair?.price(c), gameValue = db.playerValues?.[c.id]?.value;
       // the ask is only an auction floor; completed transfers went for ~half the player's Value
-      // (median 0.46, ~0.5–0.66 under $750k). Free agents cost a 12-week signing fee instead.
+      // (median 0.46, ~0.5–0.66 under $750k). A free agent's fee is 12 × the wage you offer — and the game
+      // rejects an offer that only *matches* his asking wage ("respect the asking price"), so budget above it.
       const worth = gameValue || (fair?.byValue ? fairP : 0) || 0;
-      const expPrice = c.free ? 12 * (c.wage || 0) : Math.max(c.price || 0, AUCTION_RATIO * worth);
+      const expPrice = c.free ? 12 * freeWage(c) : Math.max(c.price || 0, AUCTION_RATIO * worth);
       // what he still sells for after 3 seasons: young players keep their value, 30+ drain to nothing
       const resale = c.free ? 0 : expPrice * resaleShare((c.age || 22) + RESALE_YEARS);
-      const cost = expPrice - DISCOUNT ** RESALE_YEARS * resale + (c.wage || 0) * 11; // net of resale, + a season of wages
+      const wageNow = c.free ? freeWage(c) : (c.wage || 0);
+      const cost = expPrice - DISCOUNT ** RESALE_YEARS * resale + wageNow * 11; // net of resale, + a season of wages
       for (const o of ours) {
         if (o.x.slot.line !== c.line) continue;
         const v = valuePath(c, o.x.slot, plan);
         const d5 = seasonGain(v, o.v, c.age);
-        evals.push({ c, slot: o.x.slot, vs: o.x.p, v, ov: o.v, d5, dNow: v.now - o.v.now, d26: v.at26 - o.v.at26, cost, perM: cost > 0 ? d5 / (cost / 1e6) : d5 * 10, fair: fairP, value: gameValue, expPrice, cheap: fair?.byValue && fairP && gameValue ? fairP / gameValue : null, wageOk: !roof || !c.wage || bill + c.wage <= roof });
+        evals.push({ c, slot: o.x.slot, vs: o.x.p, v, ov: o.v, d5, dNow: v.now - o.v.now, d26: v.at26 - o.v.at26, cost, perM: cost > 0 ? d5 / (cost / 1e6) : d5 * 10, fair: fairP, value: gameValue, expPrice, cheap: fair?.byValue && fairP && gameValue ? fairP / gameValue : null, wageOk: !roof || !wageNow || bill + wageNow <= roof });
       }
     }
     // weight every gain by how much that slot moves results in this model, so priority positions lead
@@ -4156,15 +4162,15 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
         ${tag(e) ? `<div style="margin-top:2px">${tag(e)}</div>` : ''}</td>
       <td>${chip(e.slot.code)}<div class="xs mut">${esc(surname((e.dropped || e.vs).name))} out</div></td>
       <td class="n"><b style="color:var(--good)">${sg(e.dNow)}</b><div class="xs mut">${isFinite(e.plainNow) ? `rating ${sg(e.plainNow)} · ` : ''}${isFinite(e.perSeason) ? `${sg(e.perSeason)}/season · ` : ''}${f1(e.v.now)} vs ${f1(e.ov.now)}</div></td>
-      <td class="n" title="Expected winning bid: the ask (an auction floor) or about half his Value — what completed transfers typically went for. Free agents: 12-week signing fee.">≈${money(e.expPrice)}
-        <div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td>
+      <td class="n" title="Expected winning bid: the ask (an auction floor) or about half his Value — what completed transfers typically went for. Free agents: 12 × the wage you offer, above his asking wage.">≈${money(e.expPrice)}
+        <div class="xs mut">${e.c.free ? `offer ${fmt$(freeWage(e.c))}/wk · 12×` : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}${e.c.wage && !e.c.free ? ` · ${money(e.c.wage)}/wk` : ''}</div></td>
     </tr>`;
   }
   function depthRow(e, { money, sg }) {
     return `<tr><td><a href="/ver_jogador.asp?jog_id=${esc(e.c.id)}" style="color:inherit;font-weight:600">${esc(e.c.name)}</a>
         <div class="xs mut">${e.c.age} · ${esc(e.c.line)}${esc(e.c.sides || '')} · Q${Math.round(qualityOf(e.c.sk, e.c.line))} · pot ${esc(e.c.potential || '?')}</div></td>
       <td class="n"><b style="color:var(--good)">${sg(e.depth)}</b><div class="xs mut">up to ${sg(e.coverMax)}</div></td>
-      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}`}${e.c.wage ? ` · ${money(e.c.wage)}/wk` : ''}</div></td></tr>`;
+      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? `offer ${fmt$(freeWage(e.c))}/wk · 12×` : `ask ${money(e.c.price || 0)}`}${e.c.wage && !e.c.free ? ` · ${money(e.c.wage)}/wk` : ''}</div></td></tr>`;
   }
   function prospectRow(e, { money, sg }) {
     const ageTo24 = Math.max(0, 24 - e.c.age);
@@ -4174,7 +4180,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
         <div class="xs mut">rating now ${f1(roleSkill(e.c, e.c.line))} → @24 ${f1(at24)}</div></td>
       <td>${chip((e.slot || e.vs?.slot || { code: e.c.line }).code || e.c.line)}</td>
       <td class="n"><b style="color:var(--good)">${sg(e.future)}</b><div class="xs mut">today ${sg(e.gains[0])} · peak rating ${sg(e.plainPeak)}</div></td>
-      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? 'signing fee' : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}</div></td></tr>`;
+      <td class="n">≈${money(e.expPrice)}<div class="xs mut">${e.c.free ? `offer ${fmt$(freeWage(e.c))}/wk · 12×` : `ask ${money(e.c.price || 0)}${e.value ? ` · value ${money(e.value)}` : ''}`}</div></td></tr>`;
   }
   function marketRow(r, { sg, vchip }) {
     return `<tr title="${esc(`vs ${r.vs.name}: now ${f1(r.ov.now)}, at 26 ${f1(r.ov.at26)}`)}">
@@ -4247,7 +4253,7 @@ input.txt{flex:1;height:26px;border:1px solid var(--line);background:var(--bg);c
     }
     if (!B?.scannedAt) {
       h += sec('weak', 'Weakest spots', `<table><tr><th>Slot</th><th>Starter</th><th class="n">Rtg</th><th class="n">Backup</th></tr>${s.slots.slice(0, 6).map(x => `<tr><td>${chip(x.slot.code)}</td><td>${esc(x.p.name)}</td><td class="n">${f1(x.score)}</td><td class="n">${x.depth || '<span style="color:var(--bad)">0</span>'}</td></tr>`).join('')}</table>`);
-      h += sec('buy', 'Who to buy', (s.targets.length ? list(s.targets.map(t => ({ lvl: 'info', html: `<b>${t.slot.code}</b> — ${esc(t.profile)}; ≤ 23, potential ≥ Good. Replaces ${esc(t.cur.name)} (${f1(t.curScore)})${t.depth === 0 ? '; no backup today' : ''}.` }))) : '<div class="sm mut">No clear holes — buy young for potential.</div>') + `<div class="xs mut" style="margin-top:6px">Closed-bid 3-day auctions. Bosman/free signings: 30% selling tax first season; free agents cost 12× weekly wage up front.</div>`, { right: `budget ≈ ${fmt$(fin.spendable)}` });
+      h += sec('buy', 'Who to buy', (s.targets.length ? list(s.targets.map(t => ({ lvl: 'info', html: `<b>${t.slot.code}</b> — ${esc(t.profile)}; ≤ 23, potential ≥ Good. Replaces ${esc(t.cur.name)} (${f1(t.curScore)})${t.depth === 0 ? '; no backup today' : ''}.` }))) : '<div class="sm mut">No clear holes — buy young for potential.</div>') + `<div class="xs mut" style="margin-top:6px">Closed-bid 3-day auctions. Bosman/free signings: 30% selling tax first season; free agents cost 12× the weekly wage you offer — offer above their asking wage (the game rejects an equal bid), the board already budgets +5%.</div>`, { right: `budget ≈ ${fmt$(fin.spendable)}` });
     }
     h += sec('page', 'Players on this page', `<button class="btn" data-act="evalpage">Compare with my XI</button>${pageEval ? (pageEval.length ? `<table style="margin-top:8px"><tr><th>Player</th><th>Slot</th><th class="n">Δ</th></tr>${pageEval.slice(0, 25).map(e => `<tr><td>${esc(e.p.name)} <span class="xs mut">${esc(e.p.line || '')}${esc(e.p.sides || '')} ${e.p.age || ''}</span></td><td>${chip(e.slot.code)}</td><td class="n" style="color:${e.d > 0 ? 'var(--good)' : 'var(--mut)'}">${e.d > 0 ? '+' : ''}${f1(e.d)}</td></tr>`).join('')}</table>` : '<div class="xs mut" style="margin-top:6px">No players with visible skills here.</div>') : ''}`, { open: !!pageEval });
     return h;
