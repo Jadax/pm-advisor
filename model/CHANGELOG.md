@@ -2,6 +2,18 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-07 — v0.26.4: the three "No training" players were the youth team
+
+- **Live check:** the main squad's 18 orders are all set and match the rule; `treinos.asp?equipa=Y` lists
+  **Brandon Swimm, Les Mahon, Brian Goucher — all on "None"**. The game's assistant report counts every squad,
+  and the script only ever read/applied `equipa=A`.
+- **Fixed:** `parseTrainingPage` stores each squad's page in `db.trainingByTeam[A|B|Y]` (the model still reads
+  only A via `db.training`; growth is recorded from A), `trainingRows()` is the single accessor, and
+  `trainingAdvice`/`trainingDue`/`healthCheck` cover all squads. `autoTraining` applies squad by squad
+  (`equipa=A/B/Y`, staff line once from A); `refreshAll` reads the B and Y pages too.
+- **Tested offline:** advice lists a youth row with no order (`Youth Kid: None -> Passing`) alongside the
+  main-squad rows, and a squad with no players is skipped without a page load.
+
 ## 2026-12-07 — v0.26.3: training verified live (bulk select fix)
 
 - **Verified on the signed-in training page:** all 18 individual orders match the rule exactly — GK Ashaari

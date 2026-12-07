@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.26.3
+// @version      0.26.4
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.26.3';
+  const VERSION = '0.26.4';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -388,9 +388,14 @@
     return rows.length ? `${team.name}: ${rows.length} players (quality only)` : `${team.name}: info`;
   }
 
-  function parseTrainingPage(doc) {
+  // One training page per squad: equipa=A (main), B, Y (youth). The model only ever sees the main squad's
+  // fitness/potential (db.training); every squad's rows are kept in db.trainingByTeam so advice and orders
+  // cover all of them — the game's "No training: N" counts the youth team too.
+  const TRAINING_SQUADS = ['A', 'B', 'Y'];
+  function parseTrainingPage(doc, u) {
     const trs = $$('tr', doc).filter(r => r.querySelector('select[name="atributos"]') && playerLink(r));
     if (!trs.length) return null;
+    const code = clean(u?.searchParams?.get('equipa') || 'A').toUpperCase();
     const options = new Set();
     const rows = trs.map(row => {
       const toks = leafTexts(row);
@@ -416,16 +421,22 @@
       return { role: clean(c.querySelector('.tr-card__role')?.textContent), q: num((clean(c.querySelector('.tr-card__q b')?.textContent).match(/(\d)\s*\/\s*5/) || [])[1]), skill: clean(s.options[s.selectedIndex]?.textContent) };
     });
     const amFit = doc.querySelector('form[action*="treinarglobal"] input[name="minimum_fitness"]');
-    db.training = {
+    const team = {
       rows, options: [...options], staff, amFitness: amFit ? num(amFit.value) : null,
       current: clean((text.match(/Current Training\s+([A-Za-z ]+?)\s*\n/i) || [])[1]),
       lastDate: (text.match(/Last Training\s+([\d/]+)/i) || [])[1] || null,
       at: now(),
     };
-    recordGrowth(); // capture every session's gains as soon as the training page is read
+    (db.trainingByTeam = db.trainingByTeam || {})[code] = team;
+    if (code === 'A' || !db.training) { db.training = team; if (code === 'A') recordGrowth(); } // model data stays main-squad only
     save();
-    return `Training: ${rows.length} players`;
+    return `Training ${code}: ${rows.length} players`;
   }
+  // Every squad's training rows (main squad first); falls back to the single stored page for older data.
+  const trainingRows = () => {
+    const by = db.trainingByTeam;
+    return by && Object.keys(by).length ? TRAINING_SQUADS.flatMap(k => by[k]?.rows || []) : (db.training?.rows || []);
+  };
 
   function parseEconomyPage(doc) {
     const text = docText(doc.body);
@@ -946,6 +957,8 @@
     // Report, which has no skills) — the squad then never refreshed and new signings never reached the plan.
     squad: () => '/plantel.asp?equipa=2&filtro=1&pos=',
     training: () => '/treinos.asp?equipa=A',
+    trainingB: () => '/treinos.asp?equipa=B',
+    trainingY: () => '/treinos.asp?equipa=Y',
     economy: () => '/financas.asp',
     academy: () => '/academia.asp',
     stadium: () => '/info.asp?action=2',
@@ -1907,7 +1920,7 @@
    * Advisors: training, club, scouting
    * ======================================================================= */
   function trainingAdvice() {
-    const squad = db.squad?.players || [], T = db.training?.rows || [];
+    const squad = db.squad?.players || [], T = trainingRows();
     const one = (p, t) => {
       const allowed = t?.allowed?.length ? new Set(t.allowed.map(norm)) : null;
       const line = p.line || t?.line || 'M';
@@ -3068,11 +3081,11 @@
   // threshold is unset; else every 12 h.
   const noTraining = r => !clean(r.training || '') || /^(-+|—|none|no training|nothing|select.*|choose.*)$/i.test(clean(r.training || ''));
   async function trainingDue() {
-    await grab('/treinos.asp?equipa=A');
+    for (const eq of TRAINING_SQUADS) await grab(`/treinos.asp?equipa=${eq}`);
     const ids = new Set((db.squad?.players || []).map(p => p.id));
-    if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
+    if (trainingRows().some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const off = trainingAdvice().rows.some(r => r.mismatch);
-    const none = (db.training?.rows || []).some(noTraining);
+    const none = trainingRows().some(noTraining);
     const am = db.training?.amFitness != null && db.training.amFitness !== AM_FITNESS;
     return off || none || am || !db.trainingAppliedAt || now() - db.trainingAppliedAt > 12 * 3600e3;
   }
@@ -3085,33 +3098,43 @@
   async function autoTraining() {
     // advice needs skills; a signing the last squad read missed would otherwise only get a made-up default
     const ids = new Set((db.squad?.players || []).map(p => p.id));
-    if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
+    if (trainingRows().some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const ready = ({ doc }) => !!doc.querySelector('select[name="atributos"]');
     // the page also has a bulk "apply to line" select with the same name — take the form from a player row
     const trainingForm = doc => {
       const sel = $$('tr', doc).map(r => r.querySelector('select[name="atributos"]')).find(Boolean) || doc.querySelector('select[name="atributos"]');
       return sel?.form || null;
     };
-    const changed = await withFrame('/treinos.asp?equipa=A', ready, async ({ doc, win, frame }) => {
-      const n = applyTraining(doc, win);
-      const form = trainingForm(doc);
-      if (n && form) {
-        submitTraining(form);
-        await new Promise(r => frame.addEventListener('load', r, { once: true }));
-        await waitFor(() => !!frame.contentDocument?.querySelector('select[name="atributos"]'));
-      }
-      const d2 = frame.contentDocument, st = staffTrainingTarget(d2);
-      if (st) {
-        if (st.skill) setSelect(st.staff, st.skill, frame.contentWindow);
-        if (st.fitness != null) st.fit.value = String(st.fitness);
-        submitTraining(st.form);
-        await new Promise(r => frame.addEventListener('load', r, { once: true }));
-      }
-      return { n, staff: st?.skill, amFitness: st?.fitness };
-    });
-    await grab('/treinos.asp?equipa=A');
-    if (changed.n || changed.staff || changed.amFitness != null) logAction('training', [`${changed.n} individual order${changed.n === 1 ? '' : 's'} changed`, changed.staff && `staff → ${changed.staff}`, changed.amFitness != null && `assistant trains fitness below ${changed.amFitness}%`].filter(Boolean).join(' · '));
-    return changed;
+    const out = { n: 0, staff: null, amFitness: null, squads: 0 };
+    for (const eq of TRAINING_SQUADS) {
+      const known = db.trainingByTeam?.[eq]?.rows ?? (eq === 'A' ? db.training?.rows : null);
+      if (known && !known.length) continue; // that squad is known to be empty — no page work
+      out.squads++;
+      const changed = await withFrame(`/treinos.asp?equipa=${eq}`, ready, async ({ doc, win, frame }) => {
+        const n = applyTraining(doc, win);
+        const form = trainingForm(doc);
+        if (n && form) {
+          submitTraining(form);
+          await new Promise(r => frame.addEventListener('load', r, { once: true }));
+          await waitFor(() => !!frame.contentDocument?.querySelector('select[name="atributos"]'));
+        }
+        // the staff line is a club setting: set it once, from the main squad's page
+        const st = eq === 'A' ? staffTrainingTarget(frame.contentDocument) : null;
+        if (st) {
+          if (st.skill) setSelect(st.staff, st.skill, frame.contentWindow);
+          if (st.fitness != null) st.fit.value = String(st.fitness);
+          submitTraining(st.form);
+          await new Promise(r => frame.addEventListener('load', r, { once: true }));
+        }
+        return { n, staff: st?.skill, amFitness: st?.fitness };
+      });
+      out.n += changed.n;
+      if (changed.staff) out.staff = changed.staff;
+      if (changed.amFitness != null) out.amFitness = changed.amFitness;
+    }
+    for (const eq of TRAINING_SQUADS) await grab(`/treinos.asp?equipa=${eq}`);
+    if (out.n || out.staff || out.amFitness != null) logAction('training', [`${out.n} individual order${out.n === 1 ? '' : 's'} changed`, out.staff && `staff → ${out.staff}`, out.amFitness != null && `assistant trains fitness below ${out.amFitness}%`].filter(Boolean).join(' · '));
+    return out;
   }
 
   /* ---------- Contracts: renew keepers at 1 year left, at their minimum asked wage ---------- */
