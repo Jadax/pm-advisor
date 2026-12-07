@@ -2,6 +2,23 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-07 — v0.26.2: new recruits got no training order
+
+- **Reported:** the game's assistant report shows "Training — No training: 3" after signing three players; the
+  script never set their individual orders.
+- **Cause (three flaws on the same path):** `trainingAdvice` only walked `db.squad.players`, so a signing the last
+  squad read missed had no advice at all; `applyTraining` looked for `tr.sq-row` and matched on `row.dataset.jog`
+  only (the parser uses any row with the select + player link and the link's id), so rows it could not match were
+  silently skipped; and `trainingDue` was only due on a mismatch or every 12 h — "no order at all" was not a
+  trigger if the player was not in the squad.
+- **Fixed:** advice covers the union of squad and training rows (a training-only player is recommended from his
+  position/weights), `applyTraining` uses the parser's row filter and matches by id or name, `trainingDue` is due
+  whenever any row has no order (`noTraining`), and the submit is found as input/button/form (`submitTraining`).
+  `autoTraining` also refreshes the squad first when the training page has an unknown player, so the advice uses
+  his real skills instead of the position default.
+- **Tested offline:** with a squad missing two training-row players, advice now lists both (`None -> Finishing`,
+  `— -> Tackling`) and flags them.
+
 ## 2026-12-06 — v0.26.1: free-agent offers must beat the asking wage
 
 - **Reported:** the game refused an offer for a free agent with "You must respect the asking price for this

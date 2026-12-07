@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.26.1
+// @version      0.26.2
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.26.1';
+  const VERSION = '0.26.2';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -1907,10 +1907,10 @@
    * Advisors: training, club, scouting
    * ======================================================================= */
   function trainingAdvice() {
-    const rows = (db.squad?.players || []).map(p => {
-      const t = matchPlayer(p.name, db.training?.rows || [], p.id);
+    const squad = db.squad?.players || [], T = db.training?.rows || [];
+    const one = (p, t) => {
       const allowed = t?.allowed?.length ? new Set(t.allowed.map(norm)) : null;
-      const line = p.line || 'M';
+      const line = p.line || t?.line || 'M';
       const fit = t?.fit;
       let rec, why;
       // with an assistant the game swaps anyone under the line to Fitness per session, so orders stay on skills
@@ -1925,11 +1925,17 @@
         else { rec = 'Physicals'; why = 'position skills maxed'; }
       }
       const warn = [];
-      if (p.age >= 31) warn.push('31+: loses 0.4 per skill every league training');
-      else if (p.age >= 27) warn.push('27–31: may lose 0.2/skill (professionalism protects)');
-      if (t && ['Terrible', 'Very Bad', 'Bad'].includes(t.potential) && p.age >= 22) warn.push(`potential ${t.potential} — little growth left; sell once you have a better replacement`);
+      const age = p.age || t?.age;
+      if (age >= 31) warn.push('31+: loses 0.4 per skill every league training');
+      else if (age >= 27) warn.push('27–31: may lose 0.2/skill (professionalism protects)');
+      if (t && ['Terrible', 'Very Bad', 'Bad'].includes(t.potential) && age >= 22) warn.push(`potential ${t.potential} — little growth left; sell once you have a better replacement`);
       return { p, t, cur: t?.training || '—', rec, why, warn, mismatch: !!t && norm(t.training) !== norm(rec) };
-    });
+    };
+    const rows = [], seen = new Set();
+    for (const p of squad) { const t = matchPlayer(p.name, T, p.id); if (t) seen.add(String(t.id)); rows.push(one(p, t)); }
+    // a signing the last squad read missed still trains — the training page is the page we change, so never
+    // let the squad's freshness decide whether his order gets set
+    for (const t of T) if (!seen.has(String(t.id))) rows.push(one({ id: t.id, name: t.name, line: t.line, age: t.age, sk: {} }, t));
     const counts = {};
     rows.forEach(o => (counts[o.rec] = (counts[o.rec] || 0) + 1));
     return { rows, teamRec: Object.entries(counts).sort((a, b) => b[1] - a[1]), current: db.training?.current };
@@ -3031,9 +3037,13 @@
   function applyTraining(doc = document, win = PAGE) {
     const adv = trainingAdvice();
     let n = 0;
-    for (const row of $$('tr.sq-row', doc)) {
+    // same row filter the parser uses: any row with the training select and a player link, whatever its class
+    for (const row of $$('tr', doc)) {
       const sel = row.querySelector('select[name="atributos"]');
-      const r = sel && adv.rows.find(x => x.p.id === row.dataset.jog);
+      const link = playerLink(row);
+      if (!sel || !link) continue;
+      const id = row.dataset.jog || playerId(link);
+      const r = adv.rows.find(x => (id && String(x.p.id) === String(id)) || nameScore(x.p.name, clean(link.textContent)) >= 80);
       if (!r || !r.mismatch) continue;
       if (setSelect(sel, r.rec, win)) n++;
     }
@@ -3054,21 +3064,33 @@
     const fitness = fit && num(fit.value) !== AM_FITNESS ? AM_FITNESS : null;
     return skill || fitness != null ? { form, staff, skill, fit, fitness } : null;
   }
-  // Due when any order is off (a new signing starts on None) or the assistant's threshold is unset; else every 12 h.
+  // Due when any order is off, a player has no order at all (a new signing starts on None), or the assistant's
+  // threshold is unset; else every 12 h.
+  const noTraining = r => !clean(r.training || '') || /^(-+|—|none|no training|nothing|select.*|choose.*)$/i.test(clean(r.training || ''));
   async function trainingDue() {
     await grab('/treinos.asp?equipa=A');
     const ids = new Set((db.squad?.players || []).map(p => p.id));
     if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const off = trainingAdvice().rows.some(r => r.mismatch);
+    const none = (db.training?.rows || []).some(noTraining);
     const am = db.training?.amFitness != null && db.training.amFitness !== AM_FITNESS;
-    return off || am || !db.trainingAppliedAt || now() - db.trainingAppliedAt > 12 * 3600e3;
+    return off || none || am || !db.trainingAppliedAt || now() - db.trainingAppliedAt > 12 * 3600e3;
+  }
+  // The page's submit has been an <input>, a <button>, or handled by the form itself at different times.
+  function submitTraining(form) {
+    const btn = form.querySelector('input[type=submit][name=trein], button[type=submit][name=trein], input[name=trein], button[name=trein]')
+      || form.querySelector('input[type=submit], button[type=submit]');
+    if (btn) btn.click(); else form.submit();
   }
   async function autoTraining() {
+    // advice needs skills; a signing the last squad read missed would otherwise only get a made-up default
+    const ids = new Set((db.squad?.players || []).map(p => p.id));
+    if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const ready = ({ doc }) => !!doc.querySelector('select[name="atributos"]');
     const changed = await withFrame('/treinos.asp?equipa=A', ready, async ({ doc, win, frame }) => {
       const n = applyTraining(doc, win);
       if (n) {
-        doc.querySelector('select[name="atributos"]').form.querySelector('input[type=submit][name=trein]').click();
+        submitTraining(doc.querySelector('select[name="atributos"]').form);
         await new Promise(r => frame.addEventListener('load', r, { once: true }));
         await waitFor(() => !!frame.contentDocument?.querySelector('select[name="atributos"]'));
       }
@@ -3076,7 +3098,7 @@
       if (st) {
         if (st.skill) setSelect(st.staff, st.skill, frame.contentWindow);
         if (st.fitness != null) st.fit.value = String(st.fitness);
-        st.form.querySelector('input[type=submit][name=trein]').click();
+        submitTraining(st.form);
         await new Promise(r => frame.addEventListener('load', r, { once: true }));
       }
       return { n, staff: st?.skill, amFitness: st?.fitness };
