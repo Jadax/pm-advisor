@@ -2,6 +2,19 @@
 
 Newest first. Written by the daily review (and by hand) whenever the data changes the engine.
 
+## 2026-12-07 — v0.26.3: training verified live (bulk select fix)
+
+- **Verified on the signed-in training page:** all 18 individual orders match the rule exactly — GK Ashaari
+  Out of Area (CRO 8), Baez Reflexes (HAN/CRO at 20), Kesici/Mohd Positioning (PAS 8/7 > POS 6), Zapata/Farag/
+  Slater/Dziadzio Passing (PAS highest below 20), Emerson/Šustek Tackling, Zottelin/Preto Heading, Rymarz
+  Technique, Brekhun/Šeremet Finishing. The game's "No training: 3" is gone.
+- **Found on the page:** a second `select[name="atributos"]` — the toolbar's "apply to line" bulk select — sits
+  before the player rows, so `document.querySelector` could pick it and then find no form (`autoTraining`).
+  The submit form is now taken from a **player row's** select; the individual form's submit is
+  `input[name=trein]` (the `submitTraining` fallback covers that).
+- **Still worth knowing:** each player's option list is restricted by the game (`allowed`), e.g. Baez cannot
+  train Out of Area — `trainingAdvice` already filters on it, so it never picks a skill the page won't offer.
+
 ## 2026-12-07 — v0.26.2: new recruits got no training order
 
 - **Reported:** the game's assistant report shows "Training — No training: 3" after signing three players; the

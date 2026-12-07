@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         PM Copilot — Planetarium Manager assistant
 // @namespace    pm-copilot
-// @version      0.26.2
+// @version      0.26.3
 // @description  Opponent-aware tactics, match prep autopilot, training, transfers, finance and facilities for pmanager.org — learns from every match. Changelog: github.com/Jadax/pm-advisor
 // @author       Tushant Sharma
 // @license      MIT
@@ -23,7 +23,7 @@
 (() => {
   'use strict';
   if (window.top !== window.self) return;
-  const VERSION = '0.26.2';
+  const VERSION = '0.26.3';
   const PAGE = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
   /* =========================================================================
@@ -3087,10 +3087,16 @@
     const ids = new Set((db.squad?.players || []).map(p => p.id));
     if ((db.training?.rows || []).some(r => !ids.has(r.id))) await grab(PAGES.squad());
     const ready = ({ doc }) => !!doc.querySelector('select[name="atributos"]');
+    // the page also has a bulk "apply to line" select with the same name — take the form from a player row
+    const trainingForm = doc => {
+      const sel = $$('tr', doc).map(r => r.querySelector('select[name="atributos"]')).find(Boolean) || doc.querySelector('select[name="atributos"]');
+      return sel?.form || null;
+    };
     const changed = await withFrame('/treinos.asp?equipa=A', ready, async ({ doc, win, frame }) => {
       const n = applyTraining(doc, win);
-      if (n) {
-        submitTraining(doc.querySelector('select[name="atributos"]').form);
+      const form = trainingForm(doc);
+      if (n && form) {
+        submitTraining(form);
         await new Promise(r => frame.addEventListener('load', r, { once: true }));
         await waitFor(() => !!frame.contentDocument?.querySelector('select[name="atributos"]'));
       }
